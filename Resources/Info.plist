@@ -21,9 +21,9 @@
 	<key>CFBundleVersion</key>
 	<string>44</string>
 	<key>CCUsageVersion</key>
-	<string>20.1.1</string>
+	<string>20.1.4</string>
 	<key>CCUsageSHA256</key>
-	<string>45eb49994d7ed47e70a48ed2b497297da756d4b8eadef25fc365c4b89d595fb4</string>
+	<string>aaf6ca421b7047b2f3ed7f4d291a9582dc4ea29ceafe53e41bee30d88d2015ec</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>LSUIElement</key>

@@ -9,6 +9,10 @@ included in Meterlark.
 
 ## Unreleased
 
+### Changed
+
+- Update the bundled ccusage engine from 20.1.1 to 20.1.4, including upstream parsing, pricing, and reporting fixes. Claude compaction copies and Agent SDK fork copies are no longer double-counted, pi cache-warming and tool usage is counted, Codex service tiers are broken down, and tiered Gemini 4 Hydrogen ids are estimated at the base rate. Antigravity discovery now includes Orca and T3 Code conversation directories. Upstream pricing data changes can shift estimates, and Meterlark continues to disable ccusage's optional adoption telemetry.
+
 ## 1.2.17 · 2026-11-24
 
 ### Added
