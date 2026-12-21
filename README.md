@@ -92,7 +92,7 @@ precedence. Catalog changes appear in the in-app notification feed.
 
 ## Supported harness agents
 
-This source revision bundles `ccusage 20.1.1` and recognizes these local harness and agent sources. Meterlark consumes the unified `--by-agent --json` report, so a source appears when `ccusage` detects its local data:
+This source revision bundles `ccusage 20.1.4` and recognizes these local harness and agent sources. Meterlark consumes the unified `--by-agent --json` report, so a source appears when `ccusage` detects its local data:
 
 - Claude Code
 - Codex
@@ -271,7 +271,7 @@ This is a local monitor, not a billing authority. The displayed amount is an API
 
 Meterlark sets `CCUSAGE_TELEMETRY_DISABLED=1` for the bundled process, opting out of the official ccusage release's anonymous adoption ping.
 
-The source bundle includes `ccusage 20.1.1`, licensed under MIT. See `Resources/THIRD_PARTY_NOTICES.txt`.
+The source bundle includes `ccusage 20.1.4`, licensed under MIT. See `Resources/THIRD_PARTY_NOTICES.txt`.
 
 ## Contributing
 
