@@ -9,6 +9,14 @@ included in Meterlark.
 
 ## Unreleased
 
+## 1.2.19 · 2026-12-23
+
+### Fixed
+
+- Reconcile model-less usage reported by ccusage 20.1.4+ (such as pi tool-result, compaction, and branch-summary entries) as first-class `DailyUnattributedUsage` instead of rejecting pricing refreshes when `modelBreakdowns` is a strict subset of day or agent totals.
+- Preserve upstream recorded cost for model-less usage across daily snapshots, usage merges, custom pricing overlays, monthly budgets, and realtime projections without polluting `models` or `unknownPricingModels`.
+- Include unattributed usage in agent-grouped and model-grouped charts and daily detail panels so chart totals match overview and agent breakdowns, while preserving strict breakdown integrity and attributed-token monotonicity guards.
+
 ## 1.2.18 · 2026-12-21
 
 ### Changed

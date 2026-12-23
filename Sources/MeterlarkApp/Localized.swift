@@ -468,6 +468,9 @@ struct L10n: Sendable {
     var moreModels: String { text("more models", "个更多模型") }
     var expandOtherModels: String { text("Expand other models", "展开其他模型") }
     var collapseOtherModels: String { text("Collapse other models", "收起其他模型") }
+    func unattributedModelUsage(agent: String) -> String {
+        text("Unattributed (\(agent))", "未归属模型（\(agent)）")
+    }
     var models: String { text("Models", "模型") }
     var notificationFeedTitle: String { text("Notifications", "通知") }
     var notificationFeedEnabled: String { text("In-app notifications", "应用内通知") }
