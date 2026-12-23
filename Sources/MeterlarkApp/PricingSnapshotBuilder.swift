@@ -27,44 +27,19 @@ extension UsageSnapshotBuilder {
         let resolver = PricingResolver(context: pricingContext)
         var days: [DailyUsage] = []
         var dailyModels: [String: DailyModelUsage] = [:]
+        var unattributedUsage: [String: DailyUnattributedUsage] = [:]
         var agents: [String: AgentUsage] = [:]
         var models: [String: ModelUsage] = [:]
         var assessment = PricingAssessmentContext.empty
 
         for row in response.daily {
             guard let period = row.period ?? (row.agent == "all" ? "Today" : nil) else { continue }
-            let rowModels = row.agents?.flatMap { $0.modelBreakdowns ?? [] } ?? row.modelBreakdowns ?? []
-            let resolvedRows = rowModels.map { modelRow in
-                let tokens = Self.tokens(for: modelRow)
-                let resolution = resolver.resolve(
-                    modelName: modelRow.modelName ?? "",
-                    tokens: tokens,
-                    backendCost: modelRow.cost
-                )
-                if let modelName = modelRow.modelName, !modelName.isEmpty {
-                    assessment.record(
-                        modelName: modelName,
-                        outcome: resolution.outcome,
-                        catalogGap: resolution.catalogGap
-                    )
-                }
-                return (modelRow, tokens, resolution)
-            }
-            let rowCost = resolvedRows.reduce(0) { partial, item in
-                partial + (item.2.hasKnownPricing ? item.2.cost : 0)
-            }
             let dayTokens = TokenTotals(
                 inputTokens: row.inputTokens ?? 0,
                 outputTokens: row.outputTokens ?? 0,
                 cacheCreationTokens: row.cacheCreationTokens ?? 0,
                 cacheReadTokens: row.cacheReadTokens ?? 0
             )
-            days.append(DailyUsage(
-                period: period,
-                tokens: dayTokens,
-                estimatedCost: rowModels.isEmpty ? max(0, row.totalCost ?? 0) : rowCost
-            ))
-
             let agentRows = row.agents ?? [CCUsageAgentRow(
                 agent: row.agent,
                 inputTokens: row.inputTokens,
@@ -73,8 +48,13 @@ extension UsageSnapshotBuilder {
                 cacheReadTokens: row.cacheReadTokens,
                 totalTokens: row.totalTokens,
                 totalCost: row.totalCost,
+                modelsUsed: row.modelsUsed,
                 modelBreakdowns: row.modelBreakdowns
             )]
+
+            var dayAttributedCost = 0.0
+            var dayUnattributedCost = 0.0
+            var sawExplicitBreakdown = false
 
             for agentRow in agentRows {
                 let agentName = agentRow.agent ?? row.agent ?? "unknown"
@@ -90,7 +70,28 @@ extension UsageSnapshotBuilder {
                     cacheReadTokens: agentRow.cacheReadTokens ?? 0
                 )
 
+                if agentRow.modelBreakdowns != nil {
+                    sawExplicitBreakdown = true
+                }
                 let agentModels = agentRow.modelBreakdowns ?? []
+                if let residual = unattributedResidual(
+                    for: agentRow,
+                    fallbackModelsUsed: row.agents == nil ? row.modelsUsed : nil
+                ), !residual.isEmpty {
+                    agent.estimatedCost += residual.cost
+                    dayUnattributedCost += residual.cost
+                    let unattributedKey = "\(period)::\(agentName)"
+                    var entry = unattributedUsage[unattributedKey] ?? DailyUnattributedUsage(
+                        period: period,
+                        agent: agentName,
+                        tokens: .zero,
+                        estimatedCost: 0
+                    )
+                    entry.tokens += residual.tokens
+                    entry.estimatedCost += residual.cost
+                    unattributedUsage[unattributedKey] = entry
+                }
+
                 for modelRow in agentModels {
                     guard let modelName = modelRow.modelName, !modelName.isEmpty else { continue }
                     let modelTokens = Self.tokens(for: modelRow)
@@ -106,6 +107,7 @@ extension UsageSnapshotBuilder {
                     )
                     if resolution.hasKnownPricing {
                         agent.estimatedCost += resolution.cost
+                        dayAttributedCost += resolution.cost
                     }
 
                     let modelKey = "\(agentName)::\(modelName)"
@@ -187,6 +189,15 @@ extension UsageSnapshotBuilder {
                 }
                 agents[agentName] = agent
             }
+
+            let dayCost = sawExplicitBreakdown
+                ? (dayAttributedCost + dayUnattributedCost)
+                : max(0, row.totalCost ?? 0)
+            days.append(DailyUsage(
+                period: period,
+                tokens: dayTokens,
+                estimatedCost: dayCost
+            ))
         }
 
         let totalTokens = days.reduce(TokenTotals.zero) { $0 + $1.tokens }
@@ -205,6 +216,7 @@ extension UsageSnapshotBuilder {
             modelCatalogRevision: pricingContext.remoteCatalogRevision,
             days: days.sorted { $0.period < $1.period },
             dailyModels: dailyModels.values.sorted { $0.id < $1.id },
+            unattributedUsage: unattributedUsage.values.sorted { $0.id < $1.id },
             agents: agents.values.sorted { $0.estimatedCost > $1.estimatedCost },
             models: sortedModels,
             totalTokens: totalTokens,
@@ -260,6 +272,7 @@ extension UsageSnapshotBuilder {
         var explicitTotalTokens: Int64?
         var fallbackTotalTokens: Int64 = 0
         var fallbackCost = 0.0
+        var unattributedCost = 0.0
         var sawModelBreakdown = false
         var assessment = PricingAssessmentContext.empty
 
@@ -276,6 +289,7 @@ extension UsageSnapshotBuilder {
                 cacheReadTokens: row.cacheReadTokens,
                 totalTokens: row.totalTokens,
                 totalCost: row.totalCost,
+                modelsUsed: row.modelsUsed,
                 modelBreakdowns: row.modelBreakdowns
             )
             let agentRows = row.agents?.isEmpty == false ? row.agents! : [fallbackAgent]
@@ -283,17 +297,28 @@ extension UsageSnapshotBuilder {
                 Self.saturatingAdd(partial, Self.tokenTotal(for: agent))
             }
 
-            let modelRows = agentRows.flatMap { agent in
-                (agent.modelBreakdowns ?? []).map {
-                    (agent: agent.agent ?? row.agent ?? "unknown", model: $0)
-                }
-            }
-            if modelRows.isEmpty {
+            let hasExplicitBreakdown = agentRows.contains { $0.modelBreakdowns != nil }
+            if !hasExplicitBreakdown {
                 fallbackCost += max(0, row.totalCost ?? 0)
                 continue
             }
 
             sawModelBreakdown = true
+            for agent in agentRows {
+                if let residual = unattributedResidual(
+                    for: agent,
+                    fallbackModelsUsed: row.agents?.isEmpty == false ? nil : row.modelsUsed
+                ) {
+                    unattributedCost += residual.cost
+                }
+            }
+
+            let modelRows = agentRows.flatMap { agent in
+                (agent.modelBreakdowns ?? []).map {
+                    (agent: agent.agent ?? row.agent ?? "unknown", model: $0)
+                }
+            }
+
             for (agentName, modelRow) in modelRows {
                 guard let modelName = modelRow.modelName, !modelName.isEmpty else { continue }
                 let key = "\(agentName)::\(modelName)"
@@ -349,7 +374,7 @@ extension UsageSnapshotBuilder {
 
         let sortedModels = models.values.sorted { $0.id < $1.id }
         let estimatedCost = sawModelBreakdown
-            ? sortedModels.reduce(0) { $0 + $1.estimatedCost }
+            ? (sortedModels.reduce(0) { $0 + $1.estimatedCost } + unattributedCost)
             : fallbackCost
         let totalTokens = explicitTotalTokens ?? max(
             fallbackTotalTokens,
@@ -410,30 +435,44 @@ extension UsageSnapshotBuilder {
         }
 
         return rowsToAggregate.reduce(0) { partial, row in
-            let modelRows: [CCUsageModelRow]
-            if let agents = row.agents, !agents.isEmpty {
-                modelRows = agents.flatMap { $0.modelBreakdowns ?? [] }
-            } else {
-                modelRows = row.modelBreakdowns ?? []
+            let fallbackAgent = CCUsageAgentRow(
+                agent: row.agent,
+                inputTokens: row.inputTokens,
+                outputTokens: row.outputTokens,
+                cacheCreationTokens: row.cacheCreationTokens,
+                cacheReadTokens: row.cacheReadTokens,
+                totalTokens: row.totalTokens,
+                totalCost: row.totalCost,
+                modelsUsed: row.modelsUsed,
+                modelBreakdowns: row.modelBreakdowns
+            )
+            let agentRows = row.agents?.isEmpty == false ? row.agents! : [fallbackAgent]
+            guard agentRows.contains(where: { $0.modelBreakdowns != nil }) else {
+                return partial + max(0, row.totalCost ?? 0)
             }
-            guard !modelRows.isEmpty else { return partial + max(0, row.totalCost ?? 0) }
+            let modelRows = agentRows.flatMap { $0.modelBreakdowns ?? [] }
             let knownCost = modelRows.reduce(0) { cost, modelRow in
-                let modelName = modelRow.modelName ?? ""
+                guard let modelName = modelRow.modelName, !modelName.isEmpty else { return cost }
                 let resolution = resolver.resolve(
                     modelName: modelName,
                     tokens: tokens(for: modelRow),
                     backendCost: modelRow.cost
                 )
-                if !modelName.isEmpty {
-                    assessment.record(
-                        modelName: modelName,
-                        outcome: resolution.outcome,
-                        catalogGap: resolution.catalogGap
-                    )
-                }
+                assessment.record(
+                    modelName: modelName,
+                    outcome: resolution.outcome,
+                    catalogGap: resolution.catalogGap
+                )
                 return cost + (resolution.hasKnownPricing ? resolution.cost : 0)
             }
-            return partial + knownCost
+            let unattributedCost = agentRows.reduce(0.0) { acc, agentRow in
+                let residual = unattributedResidual(
+                    for: agentRow,
+                    fallbackModelsUsed: row.agents?.isEmpty == false ? nil : row.modelsUsed
+                )
+                return acc + (residual?.cost ?? 0)
+            }
+            return partial + knownCost + unattributedCost
         }
     }
 

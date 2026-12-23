@@ -143,6 +143,65 @@ final class SnapshotSchemaTests: XCTestCase {
         XCTAssertFalse(tokens.hasRepresentableTotal)
     }
 
+    func testSnapshotWithoutUnattributedUsageFieldDecodesEmptyArray() throws {
+        let json = """
+        {
+          "schemaVersion": 5,
+          "generatedAt": "2026-12-21T19:25:21Z",
+          "days": [],
+          "dailyModels": [],
+          "agents": [],
+          "models": [],
+          "totalTokens": {},
+          "estimatedCost": 0,
+          "unknownPricingModels": []
+        }
+        """
+
+        let snapshot = try decode(json)
+        XCTAssertTrue(snapshot.unattributedUsage.isEmpty)
+        XCTAssertNoThrow(try snapshot.validate())
+    }
+
+    func testDuplicateOrInvalidUnattributedUsageIsRejectedByValidation() throws {
+        let duplicateJSON = """
+        {
+          "schemaVersion": 5,
+          "generatedAt": "2026-12-23T12:00:00Z",
+          "unattributedUsage": [
+            {"period": "2026-12-08", "agent": "pi", "tokens": {"inputTokens": 6}, "estimatedCost": 0},
+            {"period": "2026-12-08", "agent": "pi", "tokens": {"inputTokens": 6}, "estimatedCost": 0}
+          ],
+          "totalTokens": {}
+        }
+        """
+        XCTAssertThrowsError(try decode(duplicateJSON).validate())
+
+        let negativeCostJSON = """
+        {
+          "schemaVersion": 5,
+          "generatedAt": "2026-12-23T12:00:00Z",
+          "unattributedUsage": [
+            {"period": "2026-12-08", "agent": "pi", "tokens": {"inputTokens": 6}, "estimatedCost": -0.5}
+          ],
+          "totalTokens": {}
+        }
+        """
+        XCTAssertThrowsError(try decode(negativeCostJSON).validate())
+
+        let negativeTokenJSON = """
+        {
+          "schemaVersion": 5,
+          "generatedAt": "2026-12-23T12:00:00Z",
+          "unattributedUsage": [
+            {"period": "2026-12-08", "agent": "pi", "tokens": {"inputTokens": -1}, "estimatedCost": 0}
+          ],
+          "totalTokens": {}
+        }
+        """
+        XCTAssertThrowsError(try decode(negativeTokenJSON).validate())
+    }
+
     private func decode(_ json: String) throws -> UsageSnapshot {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601

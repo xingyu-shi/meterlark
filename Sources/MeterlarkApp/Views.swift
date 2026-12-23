@@ -620,6 +620,29 @@ private struct UsageByDayChart: View {
             grouped[key] = point
         }
 
+        for item in snapshot.unattributedUsage {
+            if metric == .cost && item.estimatedCost <= 0 { continue }
+            if metric == .tokens && item.tokens.totalTokens <= 0 { continue }
+            let series: String
+            switch grouping {
+            case .agent:
+                series = item.agent
+            case .model:
+                series = "Other"
+            }
+            let key = "\(item.period)::\(series)"
+            var point = grouped[key] ?? UsageChartPoint(
+                period: item.period,
+                series: series,
+                tokens: .zero,
+                cost: 0,
+                timeZone: reportingTimeZone
+            )
+            point.tokens += item.tokens
+            point.cost += item.estimatedCost
+            grouped[key] = point
+        }
+
         if grouped.isEmpty {
             return snapshot.days.map {
                 UsageChartPoint(
@@ -649,7 +672,9 @@ private struct UsageByDayChart: View {
             var result = Dictionary(uniqueKeysWithValues: rankedModelNames.enumerated().map { index, name in
                 (name, palette[index % palette.count])
             })
-            if !showAllModels, rankedModelNames.count > Self.maxModelSeries {
+            let hasOtherSeries = (!showAllModels && rankedModelNames.count > Self.maxModelSeries)
+                || !snapshot.unattributedUsage.isEmpty
+            if hasOtherSeries {
                 result["Other"] = palette[Self.maxModelSeries % palette.count]
             }
             return result
@@ -872,6 +897,7 @@ private struct UsageByDayChart: View {
                     timeZone: reportingTimeZone,
                     points: points.filter { $0.period == selectedPeriod },
                     dailyModels: snapshot.dailyModels.filter { $0.period == selectedPeriod },
+                    unattributedUsage: snapshot.unattributedUsage.filter { $0.period == selectedPeriod },
                     metric: metric,
                     grouping: grouping,
                     colors: colors,
@@ -930,7 +956,7 @@ private struct UsageByDayChart: View {
 
     @ViewBuilder
     private func legendItem(_ name: String) -> some View {
-        if name == "Other", grouping == .model, !showAllModels {
+        if name == "Other", grouping == .model, !showAllModels, rankedModelNames.count > Self.maxModelSeries {
             Button {
                 showAllModels = true
             } label: {
@@ -1116,6 +1142,7 @@ private struct UsageChartDetail: View {
     let timeZone: TimeZone
     let points: [UsageChartPoint]
     let dailyModels: [DailyModelUsage]
+    let unattributedUsage: [DailyUnattributedUsage]
     let metric: ChartMetric
     let grouping: ChartGrouping
     let colors: [String: Color]
@@ -1131,9 +1158,13 @@ private struct UsageChartDetail: View {
     private var totalTokens: Int64 { points.reduce(0) { $0 + $1.tokens.totalTokens } }
     private var totalCost: Double { points.reduce(0) { $0 + $1.cost } }
 
-    private var modelTotalTokens: Int64 { dailyModels.reduce(0) { $0 + $1.tokens.totalTokens } }
+    private var modelTotalTokens: Int64 {
+        dailyModels.reduce(0) { $0 + $1.tokens.totalTokens }
+            + unattributedUsage.reduce(0) { $0 + $1.tokens.totalTokens }
+    }
     private var modelTotalCost: Double {
         dailyModels.reduce(0) { $0 + ($1.hasKnownPricing ? $1.estimatedCost : 0) }
+            + unattributedUsage.reduce(0) { $0 + $1.estimatedCost }
     }
 
     var body: some View {
@@ -1177,6 +1208,23 @@ private struct UsageChartDetail: View {
                         language: language,
                         pricingProviderDisplayNames: pricingProviderDisplayNames,
                         pricingDetails: pricingDetails(model.name)
+                    )
+                }
+                ForEach(unattributedUsage.sorted {
+                    let lhs = metric == .tokens ? Double($0.tokens.totalTokens) : $0.estimatedCost
+                    let rhs = metric == .tokens ? Double($1.tokens.totalTokens) : $1.estimatedCost
+                    return lhs == rhs ? $0.agent < $1.agent : lhs > rhs
+                }) { item in
+                    UsageDetailRow(
+                        point: UsageChartPoint(
+                            period: item.period,
+                            series: copy.unattributedModelUsage(agent: item.agent),
+                            tokens: item.tokens,
+                            cost: item.estimatedCost,
+                            timeZone: timeZone
+                        ),
+                        color: colors["Other"] ?? Color.muted,
+                        metric: metric
                     )
                 }
             } else {

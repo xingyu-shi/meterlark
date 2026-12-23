@@ -106,6 +106,7 @@ enum PricingSnapshotAnnotation {
             modelCatalogRevision: modelCatalogRevision ?? snapshot.modelCatalogRevision,
             days: snapshot.days,
             dailyModels: dailyModels,
+            unattributedUsage: snapshot.unattributedUsage,
             agents: snapshot.agents,
             models: models,
             totalTokens: snapshot.totalTokens,

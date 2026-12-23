@@ -712,6 +712,786 @@ final class UsageDecodingTests: XCTestCase {
         ))
     }
 
+    func testUnattributedPiUsageReconcilesAndDoesNotPolluteUnknownModels() throws {
+        let response = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-08",
+            "inputTokens": 106,
+            "outputTokens": 231,
+            "cacheCreationTokens": 406,
+            "cacheReadTokens": 1000,
+            "totalTokens": 1743,
+            "totalCost": 1.5,
+            "modelsUsed": ["[pi] gpt-6-luna"],
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 106,
+              "outputTokens": 231,
+              "cacheCreationTokens": 406,
+              "cacheReadTokens": 1000,
+              "totalTokens": 1743,
+              "totalCost": 1.5,
+              "modelsUsed": ["[pi] gpt-6-luna"],
+              "modelBreakdowns": [{
+                "modelName": "[pi] gpt-6-luna",
+                "inputTokens": 100,
+                "outputTokens": 200,
+                "cacheCreationTokens": 300,
+                "cacheReadTokens": 1000,
+                "cost": 1.5
+              }]
+            }]
+          }]
+        }
+        """.utf8))
+
+        let scope = UsageQueryScope(since: "2026-12-01", until: "2026-12-23", timeZone: "America/Toronto", lookbackDays: 30)
+        let rawSnapshot = UsageSnapshotBuilder.make(from: response, pricingUpdatedAt: Date(), queryScope: scope)
+        let resolvedResult = UsageSnapshotBuilder.makeResult(
+            from: response,
+            pricingUpdatedAt: Date(),
+            queryScope: scope,
+            pricingContext: .empty
+        )
+
+        for snapshot in [rawSnapshot, resolvedResult.snapshot] {
+            XCTAssertEqual(snapshot.unattributedUsage.count, 1)
+            XCTAssertEqual(snapshot.unattributedUsage.first?.period, "2026-12-08")
+            XCTAssertEqual(snapshot.unattributedUsage.first?.agent, "pi")
+            XCTAssertEqual(
+                snapshot.unattributedUsage.first?.tokens,
+                TokenTotals(inputTokens: 6, outputTokens: 31, cacheCreationTokens: 106, cacheReadTokens: 0)
+            )
+            XCTAssertEqual(snapshot.unattributedUsage.first?.estimatedCost ?? -1, 0, accuracy: 0.0001)
+            XCTAssertEqual(snapshot.models.map { $0.name }, ["[pi] gpt-6-luna"])
+            XCTAssertTrue(snapshot.unknownPricingModels.isEmpty)
+            XCTAssertEqual(snapshot.estimatedCost, 1.5, accuracy: 0.0001)
+            XCTAssertNoThrow(try snapshot.validate())
+            XCTAssertTrue(PricingRefreshPolicy.accepts(candidate: snapshot, previous: .empty))
+            XCTAssertTrue(PricingRefreshPolicy.acceptsAfterPricingRevisionChange(candidate: snapshot))
+        }
+    }
+
+    func testUnattributedRecordedCostIsPreservedAcrossCustomPricingAndMonthlyBudget() throws {
+        let response = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 1500,
+            "outputTokens": 500,
+            "cacheCreationTokens": 0,
+            "cacheReadTokens": 0,
+            "totalTokens": 2000,
+            "totalCost": 2.45,
+            "modelsUsed": ["[pi] claude-opus"],
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 1500,
+              "outputTokens": 500,
+              "cacheCreationTokens": 0,
+              "cacheReadTokens": 0,
+              "totalTokens": 2000,
+              "totalCost": 2.45,
+              "modelsUsed": ["[pi] claude-opus"],
+              "modelBreakdowns": [{
+                "modelName": "[pi] claude-opus",
+                "inputTokens": 1000,
+                "outputTokens": 400,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "cost": 2.0
+              }]
+            }]
+          }],
+          "monthly": [{
+            "agent": "all",
+            "period": "2026-12",
+            "inputTokens": 1500,
+            "outputTokens": 500,
+            "cacheCreationTokens": 0,
+            "cacheReadTokens": 0,
+            "totalTokens": 2000,
+            "totalCost": 2.45,
+            "modelsUsed": ["[pi] claude-opus"],
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 1500,
+              "outputTokens": 500,
+              "cacheCreationTokens": 0,
+              "cacheReadTokens": 0,
+              "totalTokens": 2000,
+              "totalCost": 2.45,
+              "modelsUsed": ["[pi] claude-opus"],
+              "modelBreakdowns": [{
+                "modelName": "[pi] claude-opus",
+                "inputTokens": 1000,
+                "outputTokens": 400,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "cost": 2.0
+              }]
+            }]
+          }]
+        }
+        """.utf8))
+
+        // Custom pricing sets [pi] claude-opus to $10.00 (1000*0.005 + 400*0.0125).
+        // The unattributed residual cost ($2.45 - $2.00 = $0.45) must be computed
+        // from raw backend costs and preserved untouched alongside the $10.00 override.
+        let customTable = CustomPricingTable(entries: [
+            "[pi] claude-opus": CustomModelPricing(
+                inputCostPerToken: 0.005,
+                outputCostPerToken: 0.0125,
+                cacheCreationInputTokenCost: nil,
+                cacheReadInputTokenCost: nil
+            )
+        ])
+        let context = PricingResolutionContext(table: customTable)
+
+        let result = UsageSnapshotBuilder.makeResult(
+            from: response,
+            pricingUpdatedAt: Date(),
+            pricingContext: context
+        )
+        let snapshot = result.snapshot
+        XCTAssertEqual(snapshot.unattributedUsage.count, 1)
+        XCTAssertEqual(snapshot.unattributedUsage.first?.estimatedCost ?? -1, 0.45, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.days.first?.estimatedCost ?? -1, 2.45, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.agents.first?.estimatedCost ?? -1, 2.45, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.estimatedCost, 2.45, accuracy: 0.0001)
+        XCTAssertEqual(snapshot.models.first?.estimatedCost ?? -1, 2.0, accuracy: 0.0001)
+
+        // Annotation, CustomPricingOverlay, and mergingUsage must preserve unattributed cost.
+        let annotated = PricingSnapshotAnnotation.apply(
+            to: snapshot,
+            customPricingRevision: customTable.revision,
+            appliedModelNames: ["[pi] claude-opus"]
+        )
+        XCTAssertEqual(annotated.unattributedUsage, snapshot.unattributedUsage)
+
+        let rawSnapshot = UsageSnapshotBuilder.make(from: response, pricingUpdatedAt: Date())
+        let overlaid = CustomPricingOverlay.apply(to: rawSnapshot, table: customTable)
+        XCTAssertEqual(overlaid.unattributedUsage, rawSnapshot.unattributedUsage)
+        XCTAssertEqual(overlaid.days.first?.estimatedCost ?? -1, 10.45, accuracy: 0.0001)
+        XCTAssertEqual(overlaid.agents.first?.estimatedCost ?? -1, 10.45, accuracy: 0.0001)
+        XCTAssertEqual(overlaid.estimatedCost, 10.45, accuracy: 0.0001)
+
+        let merged = UsageSnapshot.mergingUsage(annotated, preservingPricingFrom: annotated)
+        XCTAssertEqual(merged.unattributedUsage, annotated.unattributedUsage)
+        XCTAssertEqual(merged.days.first?.estimatedCost ?? -1, 2.45, accuracy: 0.0001)
+        XCTAssertEqual(merged.agents.first?.estimatedCost ?? -1, 2.45, accuracy: 0.0001)
+        XCTAssertEqual(merged.estimatedCost, 2.45, accuracy: 0.0001)
+
+        // Monthly budget and realtime anchor must include unattributed recorded cost too.
+        let monthlyResolved = UsageSnapshotBuilder.makeMonthlyBudget(
+            from: response,
+            month: "2026-12",
+            pricingUpdatedAt: Date(),
+            customPricingRevision: customTable.revision,
+            realtimeAnchorDay: "2026-12-18",
+            pricingContext: context
+        )
+        XCTAssertEqual(monthlyResolved.estimatedCost, 2.45, accuracy: 0.0001)
+        XCTAssertEqual(monthlyResolved.realtimeAnchorTodayCost ?? -1, 2.45, accuracy: 0.0001)
+
+        // When the backend returned 0 for the named model (while still recording
+        // $0.45 for model-less usage), PricingResolver calculates $10.00 for the
+        // named model and preserves the $0.45 residual separately (= $10.45).
+        let backendZeroResponse = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 1500,
+            "outputTokens": 500,
+            "cacheCreationTokens": 0,
+            "cacheReadTokens": 0,
+            "totalTokens": 2000,
+            "totalCost": 0.45,
+            "modelsUsed": ["[pi] claude-opus"],
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 1500,
+              "outputTokens": 500,
+              "cacheCreationTokens": 0,
+              "cacheReadTokens": 0,
+              "totalTokens": 2000,
+              "totalCost": 0.45,
+              "modelsUsed": ["[pi] claude-opus"],
+              "modelBreakdowns": [{
+                "modelName": "[pi] claude-opus",
+                "inputTokens": 1000,
+                "outputTokens": 400,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "cost": 0
+              }]
+            }]
+          }],
+          "monthly": [{
+            "agent": "all",
+            "period": "2026-12",
+            "inputTokens": 1500,
+            "outputTokens": 500,
+            "cacheCreationTokens": 0,
+            "cacheReadTokens": 0,
+            "totalTokens": 2000,
+            "totalCost": 0.45,
+            "modelsUsed": ["[pi] claude-opus"],
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 1500,
+              "outputTokens": 500,
+              "cacheCreationTokens": 0,
+              "cacheReadTokens": 0,
+              "totalTokens": 2000,
+              "totalCost": 0.45,
+              "modelsUsed": ["[pi] claude-opus"],
+              "modelBreakdowns": [{
+                "modelName": "[pi] claude-opus",
+                "inputTokens": 1000,
+                "outputTokens": 400,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "cost": 0
+              }]
+            }]
+          }]
+        }
+        """.utf8))
+        let zeroBackendResolved = UsageSnapshotBuilder.makeResult(
+            from: backendZeroResponse,
+            pricingUpdatedAt: Date(),
+            pricingContext: context
+        ).snapshot
+        XCTAssertEqual(zeroBackendResolved.unattributedUsage.first?.estimatedCost ?? -1, 0.45, accuracy: 0.0001)
+        XCTAssertEqual(zeroBackendResolved.models.first?.estimatedCost ?? -1, 10.0, accuracy: 0.0001)
+        XCTAssertEqual(zeroBackendResolved.days.first?.estimatedCost ?? -1, 10.45, accuracy: 0.0001)
+        XCTAssertEqual(zeroBackendResolved.agents.first?.estimatedCost ?? -1, 10.45, accuracy: 0.0001)
+        XCTAssertEqual(zeroBackendResolved.estimatedCost, 10.45, accuracy: 0.0001)
+
+        let zeroBackendMonthly = UsageSnapshotBuilder.makeMonthlyBudget(
+            from: backendZeroResponse,
+            month: "2026-12",
+            pricingUpdatedAt: Date(),
+            customPricingRevision: customTable.revision,
+            realtimeAnchorDay: "2026-12-18",
+            pricingContext: context
+        )
+        XCTAssertEqual(zeroBackendMonthly.estimatedCost, 10.45, accuracy: 0.0001)
+        XCTAssertEqual(zeroBackendMonthly.realtimeAnchorTodayCost ?? -1, 10.45, accuracy: 0.0001)
+
+        let monthlyRaw = UsageSnapshotBuilder.makeMonthlyBudget(
+            from: response,
+            month: "2026-12",
+            pricingUpdatedAt: Date(),
+            customPricingRevision: nil,
+            realtimeAnchorDay: "2026-12-18"
+        )
+        XCTAssertEqual(monthlyRaw.estimatedCost, 2.45, accuracy: 0.0001)
+        XCTAssertEqual(monthlyRaw.realtimeAnchorTodayCost ?? -1, 2.45, accuracy: 0.0001)
+    }
+
+    func testDayWithOnlyUnattributedUsageReconcilesAndMergesCleanly() throws {
+        let response = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-08",
+            "inputTokens": 6,
+            "outputTokens": 8231,
+            "cacheCreationTokens": 142406,
+            "cacheReadTokens": 0,
+            "totalTokens": 150643,
+            "totalCost": 0.35,
+            "modelsUsed": [],
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 6,
+              "outputTokens": 8231,
+              "cacheCreationTokens": 142406,
+              "cacheReadTokens": 0,
+              "totalTokens": 150643,
+              "totalCost": 0.35,
+              "modelsUsed": [],
+              "modelBreakdowns": []
+            }]
+          }]
+        }
+        """.utf8))
+
+        let snapshot = UsageSnapshotBuilder.make(from: response, pricingUpdatedAt: Date())
+        XCTAssertTrue(snapshot.dailyModels.isEmpty)
+        XCTAssertEqual(snapshot.unattributedUsage.count, 1)
+        XCTAssertEqual(snapshot.estimatedCost, 0.35, accuracy: 0.0001)
+        XCTAssertTrue(PricingRefreshPolicy.accepts(candidate: snapshot, previous: .empty))
+
+        let merged = UsageSnapshot.mergingUsage(snapshot, preservingPricingFrom: .empty)
+        XCTAssertEqual(merged.days.first?.estimatedCost ?? -1, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(merged.agents.first?.estimatedCost ?? -1, 0.35, accuracy: 0.0001)
+        XCTAssertEqual(merged.estimatedCost, 0.35, accuracy: 0.0001)
+    }
+
+    func testPricingPolicyStillRejectsDroppedModelsDeclaredInModelsUsed() throws {
+        let response = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 1000,
+            "outputTokens": 0,
+            "cacheCreationTokens": 0,
+            "cacheReadTokens": 0,
+            "totalTokens": 1000,
+            "totalCost": 5.0,
+            "modelsUsed": ["model-a", "model-b"],
+            "agents": [{
+              "agent": "codex",
+              "inputTokens": 1000,
+              "outputTokens": 0,
+              "cacheCreationTokens": 0,
+              "cacheReadTokens": 0,
+              "totalTokens": 1000,
+              "totalCost": 5.0,
+              "modelsUsed": ["model-a", "model-b"],
+              "modelBreakdowns": [{
+                "modelName": "model-a",
+                "inputTokens": 200,
+                "outputTokens": 0,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "cost": 1.0
+              }]
+            }]
+          }]
+        }
+        """.utf8))
+
+        let snapshot = UsageSnapshotBuilder.make(from: response, pricingUpdatedAt: Date())
+        XCTAssertTrue(snapshot.unattributedUsage.isEmpty)
+        XCTAssertFalse(PricingRefreshPolicy.accepts(candidate: snapshot, previous: .empty))
+        XCTAssertFalse(PricingRefreshPolicy.acceptsAfterPricingRevisionChange(candidate: snapshot))
+    }
+
+    func testPricingPolicyRejectsBreakdownExceedingRowTotals() throws {
+        let response = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 100,
+            "outputTokens": 50,
+            "cacheCreationTokens": 0,
+            "cacheReadTokens": 0,
+            "totalTokens": 150,
+            "totalCost": 1.0,
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 100,
+              "outputTokens": 50,
+              "cacheCreationTokens": 0,
+              "cacheReadTokens": 0,
+              "totalTokens": 150,
+              "totalCost": 1.0,
+              "modelBreakdowns": [{
+                "modelName": "[pi] gpt-6-luna",
+                "inputTokens": 120,
+                "outputTokens": 30,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "cost": 1.0
+              }]
+            }]
+          }]
+        }
+        """.utf8))
+
+        let snapshot = UsageSnapshotBuilder.make(from: response, pricingUpdatedAt: Date())
+        XCTAssertTrue(snapshot.unattributedUsage.isEmpty)
+        XCTAssertFalse(PricingRefreshPolicy.accepts(candidate: snapshot, previous: .empty))
+    }
+
+    func testPricingPolicyRejectsAttributedTokenRegressionShiftedIntoUnattributed() {
+        let scope = UsageQueryScope(since: "2026-12-01", until: "2026-12-23", timeZone: "America/Toronto", lookbackDays: 30)
+        let fullTokens = TokenTotals(inputTokens: 1000)
+        let previous = UsageSnapshot(
+            schemaVersion: UsageSnapshot.currentSchemaVersion,
+            generatedAt: Date(),
+            pricingUpdatedAt: Date(),
+            queryScope: scope,
+            days: [DailyUsage(period: "2026-12-18", tokens: fullTokens, estimatedCost: 10)],
+            dailyModels: [DailyModelUsage(
+                period: "2026-12-18",
+                agent: "codex",
+                name: "gpt-6-luna",
+                tokens: fullTokens,
+                estimatedCost: 10,
+                hasKnownPricing: true
+            )],
+            unattributedUsage: [],
+            agents: [AgentUsage(name: "codex", tokens: fullTokens, estimatedCost: 10)],
+            models: [ModelUsage(agent: "codex", name: "gpt-6-luna", tokens: fullTokens, estimatedCost: 10, hasKnownPricing: true)],
+            totalTokens: fullTokens,
+            estimatedCost: 10,
+            unknownPricingModels: []
+        )
+
+        // Malformed candidate keeps totalTokens == 1000, but drops 800 tokens out
+        // of dailyModels and shifts them into unattributedUsage.
+        let shrunkenModelTokens = TokenTotals(inputTokens: 200)
+        let shiftedUnattributedTokens = TokenTotals(inputTokens: 800)
+        let candidate = UsageSnapshot(
+            schemaVersion: UsageSnapshot.currentSchemaVersion,
+            generatedAt: Date(),
+            pricingUpdatedAt: Date(),
+            queryScope: scope,
+            days: [DailyUsage(period: "2026-12-18", tokens: fullTokens, estimatedCost: 2)],
+            dailyModels: [DailyModelUsage(
+                period: "2026-12-18",
+                agent: "codex",
+                name: "gpt-6-luna",
+                tokens: shrunkenModelTokens,
+                estimatedCost: 2,
+                hasKnownPricing: true
+            )],
+            unattributedUsage: [DailyUnattributedUsage(
+                period: "2026-12-18",
+                agent: "codex",
+                tokens: shiftedUnattributedTokens,
+                estimatedCost: 0
+            )],
+            agents: [AgentUsage(name: "codex", tokens: fullTokens, estimatedCost: 2)],
+            models: [ModelUsage(agent: "codex", name: "gpt-6-luna", tokens: shrunkenModelTokens, estimatedCost: 2, hasKnownPricing: true)],
+            totalTokens: fullTokens,
+            estimatedCost: 2,
+            unknownPricingModels: []
+        )
+
+        XCTAssertFalse(PricingRefreshPolicy.accepts(candidate: candidate, previous: previous))
+    }
+
+    func testExcludingAgentRemovesItsUnattributedResidual() throws {
+        let response = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 300,
+            "outputTokens": 0,
+            "cacheCreationTokens": 0,
+            "cacheReadTokens": 0,
+            "totalTokens": 300,
+            "totalCost": 3.5,
+            "modelsUsed": ["gpt-6-luna", "[pi] gpt-6-luna"],
+            "agents": [
+              {
+                "agent": "codex",
+                "inputTokens": 100,
+                "outputTokens": 0,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "totalTokens": 100,
+                "totalCost": 1.0,
+                "modelsUsed": ["gpt-6-luna"],
+                "modelBreakdowns": [{"modelName": "gpt-6-luna", "inputTokens": 100, "cost": 1.0}]
+              },
+              {
+                "agent": "pi",
+                "inputTokens": 200,
+                "outputTokens": 0,
+                "cacheCreationTokens": 0,
+                "cacheReadTokens": 0,
+                "totalTokens": 200,
+                "totalCost": 2.5,
+                "modelsUsed": ["[pi] gpt-6-luna"],
+                "modelBreakdowns": [{"modelName": "[pi] gpt-6-luna", "inputTokens": 150, "cost": 2.0}]
+              }
+            ]
+          }]
+        }
+        """.utf8))
+
+        let filtered = response.excludingAgents(["pi"])
+        let snapshot = UsageSnapshotBuilder.make(from: filtered, pricingUpdatedAt: Date())
+
+        XCTAssertTrue(snapshot.unattributedUsage.isEmpty)
+        XCTAssertEqual(snapshot.agents.map(\.name), ["codex"])
+        XCTAssertEqual(snapshot.totalTokens.inputTokens, 100)
+        XCTAssertEqual(snapshot.estimatedCost, 1.0, accuracy: 0.0001)
+        XCTAssertTrue(PricingRefreshPolicy.accepts(candidate: snapshot, previous: .empty))
+    }
+
+    func testUnattributedOnlyCandidateAcrossChangedScopeIsAcceptedWhileSameScopeIsRejected() {
+        let oldScope = UsageQueryScope(since: "2026-12-01", until: "2026-12-22", timeZone: "America/Toronto", lookbackDays: 30)
+        let newScope = UsageQueryScope(since: "2026-12-23", until: "2026-12-23", timeZone: "America/Toronto", lookbackDays: 1)
+        let oldTokens = TokenTotals(inputTokens: 100)
+        let previous = UsageSnapshot(
+            schemaVersion: UsageSnapshot.currentSchemaVersion,
+            generatedAt: Date(),
+            pricingUpdatedAt: Date(),
+            queryScope: oldScope,
+            days: [DailyUsage(period: "2026-12-22", tokens: oldTokens, estimatedCost: 5.0)],
+            dailyModels: [DailyModelUsage(
+                period: "2026-12-22",
+                agent: "codex",
+                name: "gpt-6-luna",
+                tokens: oldTokens,
+                estimatedCost: 5.0,
+                hasKnownPricing: true
+            )],
+            unattributedUsage: [],
+            agents: [AgentUsage(name: "codex", tokens: oldTokens, estimatedCost: 5.0)],
+            models: [ModelUsage(agent: "codex", name: "gpt-6-luna", tokens: oldTokens, estimatedCost: 5.0, hasKnownPricing: true)],
+            totalTokens: oldTokens,
+            estimatedCost: 5.0,
+            unknownPricingModels: []
+        )
+
+        func makeUnattributedOnly(scope: UsageQueryScope, period: String, cost: Double) -> UsageSnapshot {
+            let tokens = TokenTotals(inputTokens: 200)
+            return UsageSnapshot(
+                schemaVersion: UsageSnapshot.currentSchemaVersion,
+                generatedAt: Date(),
+                pricingUpdatedAt: Date(),
+                queryScope: scope,
+                days: [DailyUsage(period: period, tokens: tokens, estimatedCost: cost)],
+                dailyModels: [],
+                unattributedUsage: [DailyUnattributedUsage(period: period, agent: "pi", tokens: tokens, estimatedCost: cost)],
+                agents: [AgentUsage(name: "pi", tokens: tokens, estimatedCost: cost)],
+                models: [],
+                totalTokens: tokens,
+                estimatedCost: cost,
+                unknownPricingModels: []
+            )
+        }
+
+        // Changed scope (e.g. switching to 1-day lookback or filtering to pi-only):
+        // both $0 and >$0 unattributed-only reconciled candidates must be accepted.
+        let changedScopeZero = makeUnattributedOnly(scope: newScope, period: "2026-12-23", cost: 0)
+        let changedScopePaid = makeUnattributedOnly(scope: newScope, period: "2026-12-23", cost: 0.45)
+        XCTAssertTrue(PricingRefreshPolicy.accepts(candidate: changedScopeZero, previous: previous))
+        XCTAssertTrue(PricingRefreshPolicy.accepts(candidate: changedScopePaid, previous: previous))
+        XCTAssertTrue(PricingRefreshPolicy.acceptsAfterPricingRevisionChange(candidate: changedScopeZero, previous: previous))
+        XCTAssertTrue(PricingRefreshPolicy.acceptsAfterPricingRevisionChange(candidate: changedScopeZero, previous: nil))
+
+        // Same scope where previous had named dailyModels: dropping all named models
+        // into unattributed must still be rejected.
+        let sameScopeZero = makeUnattributedOnly(scope: oldScope, period: "2026-12-22", cost: 0)
+        let sameScopePaid = makeUnattributedOnly(scope: oldScope, period: "2026-12-22", cost: 5.0)
+        XCTAssertFalse(PricingRefreshPolicy.accepts(candidate: sameScopeZero, previous: previous))
+        XCTAssertFalse(PricingRefreshPolicy.accepts(candidate: sameScopePaid, previous: previous))
+    }
+
+    func testUnattributedResidualHandlesFloatDriftNegativeCostAndEmptyModelNames() throws {
+        // 1. Float drift <= 1e-9 with zero token residual must not create a phantom entry.
+        let driftResponse = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 100,
+            "totalTokens": 100,
+            "totalCost": 1.0000000001,
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 100,
+              "totalTokens": 100,
+              "totalCost": 1.0000000001,
+              "modelBreakdowns": [{"modelName": "[pi] gpt-6-luna", "inputTokens": 100, "cost": 1.0}]
+            }]
+          }]
+        }
+        """.utf8))
+        let driftSnapshot = UsageSnapshotBuilder.make(from: driftResponse, pricingUpdatedAt: Date())
+        XCTAssertTrue(driftSnapshot.unattributedUsage.isEmpty)
+        XCTAssertTrue(PricingRefreshPolicy.accepts(candidate: driftSnapshot, previous: .empty))
+
+        // 2. Negative cost residual beyond epsilon returns nil so broken rows are rejected.
+        let negativeCostResponse = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 150,
+            "totalTokens": 150,
+            "totalCost": 1.0,
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 150,
+              "totalTokens": 150,
+              "totalCost": 1.0,
+              "modelBreakdowns": [{"modelName": "[pi] gpt-6-luna", "inputTokens": 100, "cost": 2.0}]
+            }]
+          }]
+        }
+        """.utf8))
+        let negativeCostSnapshot = UsageSnapshotBuilder.make(from: negativeCostResponse, pricingUpdatedAt: Date())
+        XCTAssertTrue(negativeCostSnapshot.unattributedUsage.isEmpty)
+        XCTAssertFalse(PricingRefreshPolicy.accepts(candidate: negativeCostSnapshot, previous: .empty))
+
+        // 3. Empty modelName row with positive cost is folded into unattributed once, never double-counted.
+        let emptyModelNameResponse = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 150,
+            "totalTokens": 150,
+            "totalCost": 2.5,
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 150,
+              "totalTokens": 150,
+              "totalCost": 2.5,
+              "modelBreakdowns": [
+                {"modelName": "[pi] gpt-6-luna", "inputTokens": 100, "cost": 2.0},
+                {"modelName": "", "inputTokens": 50, "cost": 0.5}
+              ]
+            }]
+          }],
+          "monthly": [{
+            "agent": "all",
+            "period": "2026-12",
+            "inputTokens": 150,
+            "totalTokens": 150,
+            "totalCost": 2.5,
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 150,
+              "totalTokens": 150,
+              "totalCost": 2.5,
+              "modelBreakdowns": [
+                {"modelName": "[pi] gpt-6-luna", "inputTokens": 100, "cost": 2.0},
+                {"modelName": "", "inputTokens": 50, "cost": 0.5}
+              ]
+            }]
+          }]
+        }
+        """.utf8))
+        let emptyNameRaw = UsageSnapshotBuilder.make(from: emptyModelNameResponse, pricingUpdatedAt: Date())
+        XCTAssertEqual(emptyNameRaw.estimatedCost, 2.5, accuracy: 0.0001)
+        XCTAssertEqual(emptyNameRaw.agents.first?.estimatedCost ?? -1, 2.5, accuracy: 0.0001)
+        XCTAssertEqual(emptyNameRaw.unattributedUsage.first?.estimatedCost ?? -1, 0.5, accuracy: 0.0001)
+
+        let emptyNameMonthlyRaw = UsageSnapshotBuilder.makeMonthlyBudget(
+            from: emptyModelNameResponse,
+            month: "2026-12",
+            pricingUpdatedAt: Date(),
+            customPricingRevision: nil,
+            realtimeAnchorDay: "2026-12-18"
+        )
+        XCTAssertEqual(emptyNameMonthlyRaw.estimatedCost, 2.5, accuracy: 0.0001)
+        XCTAssertEqual(emptyNameMonthlyRaw.realtimeAnchorTodayCost ?? -1, 2.5, accuracy: 0.0001)
+
+        let emptyNameMonthlyResolved = UsageSnapshotBuilder.makeMonthlyBudget(
+            from: emptyModelNameResponse,
+            month: "2026-12",
+            pricingUpdatedAt: Date(),
+            customPricingRevision: nil,
+            realtimeAnchorDay: "2026-12-18",
+            pricingContext: .empty
+        )
+        XCTAssertEqual(emptyNameMonthlyResolved.estimatedCost, 2.5, accuracy: 0.0001)
+        XCTAssertEqual(emptyNameMonthlyResolved.realtimeAnchorTodayCost ?? -1, 2.5, accuracy: 0.0001)
+    }
+
+    func testMonthlyBudgetRealtimeProjectionReflectsGrowingUnattributedAnchorDayCost() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        let tz = TimeZone(identifier: "America/Toronto")!
+        calendar.timeZone = tz
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 15))!
+
+        let calibratedResponse = try JSONDecoder().decode(CCUsageResponse.self, from: Data("""
+        {
+          "daily": [{
+            "agent": "all",
+            "period": "2026-12-18",
+            "inputTokens": 150,
+            "totalTokens": 150,
+            "totalCost": 2.45,
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 150,
+              "totalTokens": 150,
+              "totalCost": 2.45,
+              "modelBreakdowns": [{"modelName": "[pi] gpt-6-luna", "inputTokens": 100, "cost": 2.0}]
+            }]
+          }],
+          "monthly": [{
+            "agent": "all",
+            "period": "2026-12",
+            "inputTokens": 1150,
+            "totalTokens": 1150,
+            "totalCost": 12.45,
+            "agents": [{
+              "agent": "pi",
+              "inputTokens": 1150,
+              "totalTokens": 1150,
+              "totalCost": 12.45,
+              "modelBreakdowns": [{"modelName": "[pi] gpt-6-luna", "inputTokens": 1100, "cost": 12.0}]
+            }]
+          }]
+        }
+        """.utf8))
+
+        let calibratedTime = now.addingTimeInterval(-300)
+        let monthly = MonthlyBudgetSnapshot(
+            month: "2026-12",
+            timeZone: tz.identifier,
+            generatedAt: calibratedTime,
+            pricingUpdatedAt: calibratedTime,
+            customPricingRevision: nil,
+            models: UsageSnapshotBuilder.makeMonthlyBudget(
+                from: calibratedResponse,
+                month: "2026-12",
+                pricingUpdatedAt: calibratedTime,
+                customPricingRevision: nil,
+                realtimeAnchorDay: "2026-12-18",
+                timeZone: tz.identifier,
+                pricingContext: .empty
+            ).models,
+            totalTokens: 1150,
+            estimatedCost: 12.45,
+            unknownPricingModels: [],
+            realtimeAnchorDay: "2026-12-18",
+            realtimeAnchorTodayCost: 2.45
+        )
+
+        // Later live usage adds $0.55 more unattributed cost on 2026-12-18 (total day cost = $3.00).
+        let liveSnapshot = UsageSnapshot(
+            schemaVersion: UsageSnapshot.currentSchemaVersion,
+            generatedAt: now,
+            pricingUpdatedAt: calibratedTime,
+            queryScope: UsageQueryScope(since: "2026-12-18", until: "2026-12-18", timeZone: tz.identifier, lookbackDays: 1),
+            days: [DailyUsage(period: "2026-12-18", tokens: TokenTotals(inputTokens: 200), estimatedCost: 3.0)],
+            dailyModels: [DailyModelUsage(
+                period: "2026-12-18",
+                agent: "pi",
+                name: "[pi] gpt-6-luna",
+                tokens: TokenTotals(inputTokens: 100),
+                estimatedCost: 2.0,
+                hasKnownPricing: true
+            )],
+            unattributedUsage: [DailyUnattributedUsage(
+                period: "2026-12-18",
+                agent: "pi",
+                tokens: TokenTotals(inputTokens: 100),
+                estimatedCost: 1.0
+            )],
+            agents: [AgentUsage(name: "pi", tokens: TokenTotals(inputTokens: 200), estimatedCost: 3.0)],
+            models: [ModelUsage(agent: "pi", name: "[pi] gpt-6-luna", tokens: TokenTotals(inputTokens: 100), estimatedCost: 2.0, hasKnownPricing: true)],
+            totalTokens: TokenTotals(inputTokens: 200),
+            estimatedCost: 3.0,
+            unknownPricingModels: []
+        )
+
+        let projected = monthly.projectedCost(using: liveSnapshot, now: now, calendar: calendar)
+        XCTAssertEqual(projected ?? -1, 13.0, accuracy: 0.0001)
+    }
+
     private func makeSnapshot(cost: Double, periods: [String], unknownPricingModels: [String] = []) -> UsageSnapshot {
         let dailyCost = cost / Double(periods.count)
         let dailyTokens = TokenTotals(inputTokens: 10)

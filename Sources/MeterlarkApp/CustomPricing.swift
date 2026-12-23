@@ -836,6 +836,12 @@ enum CustomPricingOverlay {
             )
         }
 
+        let unattributedCostsByPeriod = Dictionary(grouping: snapshot.unattributedUsage, by: \.period).mapValues { items in
+            items.reduce(0) { $0 + $1.estimatedCost }
+        }
+        let unattributedCostsByAgent = Dictionary(grouping: snapshot.unattributedUsage, by: \.agent).mapValues { items in
+            items.reduce(0) { $0 + $1.estimatedCost }
+        }
         let costsByPeriod = Dictionary(grouping: dailyModels, by: \.period).mapValues { items in
             items.reduce(0) { $0 + $1.estimatedCost }
         }
@@ -850,12 +856,24 @@ enum CustomPricingOverlay {
         }
 
         let days = snapshot.days.map { day in
-            guard let cost = costsByPeriod[day.period] else { return day }
-            return DailyUsage(period: day.period, tokens: day.tokens, estimatedCost: cost)
+            let modelCost = costsByPeriod[day.period]
+            let unattributedCost = unattributedCostsByPeriod[day.period]
+            guard modelCost != nil || unattributedCost != nil else { return day }
+            return DailyUsage(
+                period: day.period,
+                tokens: day.tokens,
+                estimatedCost: (modelCost ?? 0) + (unattributedCost ?? 0)
+            )
         }
         let agents = snapshot.agents.map { agent in
-            guard let cost = costsByAgent[agent.name] else { return agent }
-            return AgentUsage(name: agent.name, tokens: agent.tokens, estimatedCost: cost)
+            let modelCost = costsByAgent[agent.name]
+            let unattributedCost = unattributedCostsByAgent[agent.name]
+            guard modelCost != nil || unattributedCost != nil else { return agent }
+            return AgentUsage(
+                name: agent.name,
+                tokens: agent.tokens,
+                estimatedCost: (modelCost ?? 0) + (unattributedCost ?? 0)
+            )
         }
         let models = snapshot.models.map { model in
             let key = "\(model.agent)::\(model.name)"
@@ -903,6 +921,7 @@ enum CustomPricingOverlay {
             customPricingRevision: table.revision,
             days: days,
             dailyModels: dailyModels,
+            unattributedUsage: snapshot.unattributedUsage,
             agents: agents,
             models: models,
             totalTokens: snapshot.totalTokens,
@@ -921,6 +940,7 @@ enum CustomPricingOverlay {
             customPricingRevision: revision,
             days: snapshot.days,
             dailyModels: snapshot.dailyModels,
+            unattributedUsage: snapshot.unattributedUsage,
             agents: snapshot.agents,
             models: snapshot.models,
             totalTokens: snapshot.totalTokens,

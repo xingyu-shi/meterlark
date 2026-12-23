@@ -229,6 +229,19 @@ struct DailyModelUsage: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// Model-less usage (such as tool-result or compaction/summary tokens and
+/// their upstream recorded cost) reported in a day/agent total without a
+/// `modelBreakdowns` entry. Kept separate from `ModelUsage` / `DailyModelUsage`
+/// so it never pollutes model-based pricing lookup or unknown-model warnings.
+struct DailyUnattributedUsage: Codable, Equatable, Identifiable, Sendable {
+    let period: String
+    let agent: String
+    var tokens: TokenTotals
+    var estimatedCost: Double
+
+    var id: String { "\(period)::\(agent)" }
+}
+
 enum PricingSource: String, Codable, Sendable {
     case ccusage
     case custom
@@ -305,6 +318,7 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
     let modelCatalogRevision: String?
     let days: [DailyUsage]
     let dailyModels: [DailyModelUsage]
+    let unattributedUsage: [DailyUnattributedUsage]
     let agents: [AgentUsage]
     let models: [ModelUsage]
     let totalTokens: TokenTotals
@@ -321,6 +335,7 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
         modelCatalogRevision: nil,
         days: [],
         dailyModels: [],
+        unattributedUsage: [],
         agents: [],
         models: [],
         totalTokens: .zero,
@@ -329,7 +344,11 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
         pricingSource: .unknown
     )
 
-    var hasData: Bool { !days.isEmpty || !models.isEmpty }
+    var hasData: Bool { !days.isEmpty || !models.isEmpty || !unattributedUsage.isEmpty }
+
+    var attributedTokens: TokenTotals {
+        dailyModels.reduce(.zero) { $0 + $1.tokens }
+    }
 
     var reportingTimeZone: TimeZone {
         guard let identifier = queryScope?.timeZone else { return .current }
@@ -367,6 +386,7 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
         modelCatalogRevision: String? = nil,
         days: [DailyUsage],
         dailyModels: [DailyModelUsage] = [],
+        unattributedUsage: [DailyUnattributedUsage] = [],
         agents: [AgentUsage],
         models: [ModelUsage],
         totalTokens: TokenTotals,
@@ -382,6 +402,7 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
         self.modelCatalogRevision = modelCatalogRevision
         self.days = days
         self.dailyModels = dailyModels
+        self.unattributedUsage = unattributedUsage
         self.agents = agents
         self.models = models
         self.totalTokens = totalTokens
@@ -391,7 +412,7 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, generatedAt, pricingUpdatedAt, queryScope, customPricingRevision, modelCatalogRevision, days, dailyModels, agents, models, totalTokens, estimatedCost, unknownPricingModels, pricingSource
+        case schemaVersion, generatedAt, pricingUpdatedAt, queryScope, customPricingRevision, modelCatalogRevision, days, dailyModels, unattributedUsage, agents, models, totalTokens, estimatedCost, unknownPricingModels, pricingSource
     }
 
     init(from decoder: Decoder) throws {
@@ -415,6 +436,7 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
         modelCatalogRevision = try container.decodeIfPresent(String.self, forKey: .modelCatalogRevision)
         days = try container.decodeIfPresent([DailyUsage].self, forKey: .days) ?? []
         dailyModels = try container.decodeIfPresent([DailyModelUsage].self, forKey: .dailyModels) ?? []
+        unattributedUsage = try container.decodeIfPresent([DailyUnattributedUsage].self, forKey: .unattributedUsage) ?? []
         agents = try container.decodeIfPresent([AgentUsage].self, forKey: .agents) ?? []
         models = try container.decodeIfPresent([ModelUsage].self, forKey: .models) ?? []
         totalTokens = try container.decodeIfPresent(TokenTotals.self, forKey: .totalTokens) ?? .zero
@@ -445,26 +467,37 @@ struct UsageSnapshot: Codable, Equatable, Sendable {
 
         let dayIDs = days.map(\.id)
         let dailyModelIDs = dailyModels.map(\.id)
+        let unattributedIDs = unattributedUsage.map(\.id)
         let agentIDs = agents.map(\.id)
         let modelIDs = models.map(\.id)
         guard Set(dayIDs).count == dayIDs.count,
               Set(dailyModelIDs).count == dailyModelIDs.count,
+              Set(unattributedIDs).count == unattributedIDs.count,
               Set(agentIDs).count == agentIDs.count,
               Set(modelIDs).count == modelIDs.count else {
             throw ValidationError.duplicateIdentifiers
         }
 
-        let tokenValues = days.flatMap { [$0.tokens.inputTokens, $0.tokens.outputTokens, $0.tokens.cacheCreationTokens, $0.tokens.cacheReadTokens] }
-            + dailyModels.flatMap { [$0.tokens.inputTokens, $0.tokens.outputTokens, $0.tokens.cacheCreationTokens, $0.tokens.cacheReadTokens] }
-            + agents.flatMap { [$0.tokens.inputTokens, $0.tokens.outputTokens, $0.tokens.cacheCreationTokens, $0.tokens.cacheReadTokens] }
-            + models.flatMap { [$0.tokens.inputTokens, $0.tokens.outputTokens, $0.tokens.cacheCreationTokens, $0.tokens.cacheReadTokens] }
-            + [totalTokens.inputTokens, totalTokens.outputTokens, totalTokens.cacheCreationTokens, totalTokens.cacheReadTokens]
-        guard tokenValues.allSatisfy({ $0 >= 0 }) else { throw ValidationError.invalidNumericValue }
-        let tokenTotals = days.map(\.tokens) + dailyModels.map(\.tokens) + agents.map(\.tokens) + models.map(\.tokens) + [totalTokens]
-        guard tokenTotals.allSatisfy(\.hasRepresentableTotal) else { throw ValidationError.invalidNumericValue }
+        var tokenTotals: [TokenTotals] = [totalTokens]
+        tokenTotals.append(contentsOf: days.map(\.tokens))
+        tokenTotals.append(contentsOf: dailyModels.map(\.tokens))
+        tokenTotals.append(contentsOf: unattributedUsage.map(\.tokens))
+        tokenTotals.append(contentsOf: agents.map(\.tokens))
+        tokenTotals.append(contentsOf: models.map(\.tokens))
+        guard tokenTotals.allSatisfy({
+            $0.inputTokens >= 0
+                && $0.outputTokens >= 0
+                && $0.cacheCreationTokens >= 0
+                && $0.cacheReadTokens >= 0
+                && $0.hasRepresentableTotal
+        }) else { throw ValidationError.invalidNumericValue }
 
-        let costs = days.map(\.estimatedCost) + agents.map(\.estimatedCost) + models.map(\.estimatedCost)
-            + dailyModels.map(\.estimatedCost) + [estimatedCost]
+        var costs: [Double] = [estimatedCost]
+        costs.append(contentsOf: days.map(\.estimatedCost))
+        costs.append(contentsOf: agents.map(\.estimatedCost))
+        costs.append(contentsOf: models.map(\.estimatedCost))
+        costs.append(contentsOf: dailyModels.map(\.estimatedCost))
+        costs.append(contentsOf: unattributedUsage.map(\.estimatedCost))
         guard costs.allSatisfy({ $0.isFinite && $0 >= 0 }) else { throw ValidationError.invalidNumericValue }
     }
 
@@ -582,6 +615,14 @@ extension UsageSnapshot {
 
         let dailyModelsByPeriod = Dictionary(grouping: dailyModels, by: \.period)
         let dailyModelsByAgent = Dictionary(grouping: dailyModels, by: \.agent)
+        let unattributedByPeriod = Dictionary(grouping: candidate.unattributedUsage, by: \.period)
+        let unattributedByAgent = Dictionary(grouping: candidate.unattributedUsage, by: \.agent)
+        let unattributedCostByPeriod = unattributedByPeriod.mapValues { items in
+            items.reduce(0) { $0 + $1.estimatedCost }
+        }
+        let unattributedCostByAgent = unattributedByAgent.mapValues { items in
+            items.reduce(0) { $0 + $1.estimatedCost }
+        }
         let trustedCostByPeriod = dailyModelsByPeriod.mapValues { items in
             items.reduce(0) { $0 + ($1.hasKnownPricing ? $1.estimatedCost : 0) }
         }
@@ -605,7 +646,9 @@ extension UsageSnapshot {
         let periodMissingPreviouslyPricedModel = Dictionary(uniqueKeysWithValues: previousPricedIDsByPeriod.map { period, previousIDs in
             (period, !previousIDs.isSubset(of: candidateIDsByPeriod[period] ?? []))
         })
-        let candidatePeriods = Set(candidate.dailyModels.map(\.period))
+        let candidatePeriods = Set(candidate.days.map(\.period))
+            .union(candidate.dailyModels.map(\.period))
+            .union(candidate.unattributedUsage.map(\.period))
         let previousPricedIDsByAgent = Dictionary(
             grouping: pricingBasisMatches
                 ? previous.dailyModels.filter { candidatePeriods.contains($0.period) && $0.hasKnownPricing }
@@ -619,19 +662,25 @@ extension UsageSnapshot {
 
         let days = candidate.days.map { day in
             let fallback = pricingBasisMatches ? (previousDays[day.period]?.estimatedCost ?? 0) : 0
-            let hasCompleteBreakdown = dailyModelsByPeriod[day.period]?.isEmpty == false
+            let hasBreakdown = dailyModelsByPeriod[day.period]?.isEmpty == false
+                || unattributedByPeriod[day.period]?.isEmpty == false
+            let hasCompleteBreakdown = hasBreakdown
                 && periodHasUnknownPricing[day.period] != true
                 && periodMissingPreviouslyPricedModel[day.period] != true
-            let cost = hasCompleteBreakdown ? (trustedCostByPeriod[day.period] ?? fallback) : fallback
+            let mergedCost = (trustedCostByPeriod[day.period] ?? 0) + (unattributedCostByPeriod[day.period] ?? 0)
+            let cost = hasCompleteBreakdown ? mergedCost : fallback
             return DailyUsage(period: day.period, tokens: day.tokens, estimatedCost: cost)
         }
 
         let agents = candidate.agents.map { agent in
             let fallback = pricingBasisMatches ? (previousAgents[agent.name]?.estimatedCost ?? 0) : 0
-            let hasCompleteBreakdown = dailyModelsByAgent[agent.name]?.isEmpty == false
+            let hasBreakdown = dailyModelsByAgent[agent.name]?.isEmpty == false
+                || unattributedByAgent[agent.name]?.isEmpty == false
+            let hasCompleteBreakdown = hasBreakdown
                 && agentHasUnknownPricing[agent.name] != true
                 && agentMissingPreviouslyPricedModel[agent.name] != true
-            let cost = hasCompleteBreakdown ? (trustedCostByAgent[agent.name] ?? fallback) : fallback
+            let mergedCost = (trustedCostByAgent[agent.name] ?? 0) + (unattributedCostByAgent[agent.name] ?? 0)
+            let cost = hasCompleteBreakdown ? mergedCost : fallback
             return AgentUsage(name: agent.name, tokens: agent.tokens, estimatedCost: cost)
         }
 
@@ -687,6 +736,7 @@ extension UsageSnapshot {
         let candidateHasUsage = candidate.totalTokens.totalTokens > 0
             || candidate.days.contains { $0.tokens.totalTokens > 0 }
             || candidate.dailyModels.contains { $0.tokens.totalTokens > 0 }
+            || candidate.unattributedUsage.contains { $0.tokens.totalTokens > 0 }
             || candidate.models.contains { $0.tokens.totalTokens > 0 }
         let emptyPricingFallback = candidateHasUsage && !hasFinalModelUsage
             ? (pricingBasisMatches ? previous.pricingSource : .unknown)
@@ -705,6 +755,7 @@ extension UsageSnapshot {
             modelCatalogRevision: candidate.modelCatalogRevision,
             days: days,
             dailyModels: dailyModels,
+            unattributedUsage: candidate.unattributedUsage,
             agents: agents,
             models: models,
             totalTokens: candidate.totalTokens,
@@ -746,10 +797,14 @@ enum PricingRefreshPolicy {
         guard previous.hasData else { return true }
 
         // A report with token data but no model breakdown cannot be safely
-        // compared with the trusted per-model pricing snapshot. Keep the old
-        // result even for a manual refresh; a missing breakdown is a malformed
-        // or incomplete report, not a legitimate price change.
+        // compared with the trusted per-model pricing snapshot for the same
+        // query scope. Keep the old result even for a manual refresh; a
+        // missing breakdown is a malformed or incomplete report, not a
+        // legitimate price change. Across a changed query scope (e.g. a new
+        // day, lookback, timezone, or agent filter), a reconciled
+        // unattributed-only report is valid.
         if candidate.totalTokens.totalTokens > 0,
+           candidate.queryScope == previous.queryScope,
            !previous.dailyModels.isEmpty,
            candidate.dailyModels.isEmpty {
             return false
@@ -761,13 +816,19 @@ enum PricingRefreshPolicy {
             pricingAssessment: pricingAssessment
         ) else { return false }
 
-        // Usage is cumulative for a fixed query scope. A lower token total is
-        // a strong signal that the report was incomplete; do not use the old
-        // cost-ratio heuristic, because real rates can change by any amount.
+        // Usage is cumulative for a fixed query scope. A lower token total —
+        // either overall or in model-attributed usage — is a strong signal that
+        // the report was incomplete or dropped model breakdowns into residual
+        // unattributed usage; do not use the old cost-ratio heuristic, because
+        // real rates can change by any amount.
         if candidate.hasData,
-           candidate.queryScope == previous.queryScope,
-           candidate.totalTokens.totalTokens < previous.totalTokens.totalTokens {
-            return false
+           candidate.queryScope == previous.queryScope {
+            if candidate.totalTokens.totalTokens < previous.totalTokens.totalTokens {
+                return false
+            }
+            if candidate.attributedTokens.totalTokens < previous.attributedTokens.totalTokens {
+                return false
+            }
         }
 
         return true
@@ -788,6 +849,10 @@ enum PricingRefreshPolicy {
         // or a zero-bearing tier that could not be evaluated safely, is not a
         // valid replacement for a previously trusted priced snapshot.
         let usedModels = candidate.models.filter { $0.tokens.totalTokens > 0 }
+        if usedModels.isEmpty, !candidate.unattributedUsage.isEmpty {
+            guard let previous else { return true }
+            return candidate.queryScope != previous.queryScope
+        }
         guard !pricingAssessment.outcomesByModel.isEmpty else {
             // Preserve the conservative legacy behavior for callers that do
             // not have the ephemeral resolver evidence.
@@ -801,22 +866,36 @@ enum PricingRefreshPolicy {
     }
 
     fileprivate static func hasReconciledBreakdown(_ snapshot: UsageSnapshot) -> Bool {
-        guard snapshot.totalTokens.totalTokens == 0 || !snapshot.dailyModels.isEmpty else { return false }
+        guard snapshot.totalTokens.totalTokens == 0
+            || !snapshot.dailyModels.isEmpty
+            || !snapshot.unattributedUsage.isEmpty else { return false }
 
         let dailyModelsByPeriod = Dictionary(grouping: snapshot.dailyModels, by: \.period)
+        let unattributedByPeriod = Dictionary(grouping: snapshot.unattributedUsage, by: \.period)
         let dayPeriods = Set(snapshot.days.map(\.period))
-        guard Set(dailyModelsByPeriod.keys).isSubset(of: dayPeriods) else { return false }
+        guard Set(dailyModelsByPeriod.keys).isSubset(of: dayPeriods),
+              Set(unattributedByPeriod.keys).isSubset(of: dayPeriods) else { return false }
 
         for day in snapshot.days {
             let modelTokens = (dailyModelsByPeriod[day.period] ?? []).reduce(TokenTotals.zero) { $0 + $1.tokens }
-            guard modelTokens == day.tokens else { return false }
+            let unattributedTokens = (unattributedByPeriod[day.period] ?? []).reduce(TokenTotals.zero) { $0 + $1.tokens }
+            guard modelTokens + unattributedTokens == day.tokens else { return false }
+        }
+
+        if !snapshot.agents.isEmpty {
+            let agentNames = Set(snapshot.agents.map(\.name))
+            let unattributedAgents = Set(snapshot.unattributedUsage.map(\.agent))
+            guard unattributedAgents.isSubset(of: agentNames) else { return false }
         }
 
         for agent in snapshot.agents {
             let modelTokens = snapshot.dailyModels
                 .filter { $0.agent == agent.name }
                 .reduce(TokenTotals.zero) { $0 + $1.tokens }
-            guard modelTokens == agent.tokens else { return false }
+            let unattributedTokens = snapshot.unattributedUsage
+                .filter { $0.agent == agent.name }
+                .reduce(TokenTotals.zero) { $0 + $1.tokens }
+            guard modelTokens + unattributedTokens == agent.tokens else { return false }
         }
 
         for model in snapshot.models {
@@ -881,6 +960,7 @@ struct CCUsageResponse: Decodable {
                         cacheReadTokens: kept.totals.map(\.cacheReadTokens) ?? row.cacheReadTokens,
                         totalTokens: kept.totals.map(\.totalTokens) ?? row.totalTokens,
                         totalCost: kept.totals.map(\.totalCost) ?? row.totalCost,
+                        modelsUsed: kept.totals.map(\.modelsUsed) ?? row.modelsUsed,
                         modelBreakdowns: kept.totals.map(\.modelBreakdowns) ?? row.modelBreakdowns
                     )
                 }
@@ -897,6 +977,7 @@ struct CCUsageResponse: Decodable {
                         cacheReadTokens: kept.totals.map(\.cacheReadTokens) ?? row.cacheReadTokens,
                         totalTokens: kept.totals.map(\.totalTokens) ?? row.totalTokens,
                         totalCost: kept.totals.map(\.totalCost) ?? row.totalCost,
+                        modelsUsed: kept.totals.map(\.modelsUsed) ?? row.modelsUsed,
                         modelBreakdowns: kept.totals.map(\.modelBreakdowns) ?? row.modelBreakdowns
                     )
                 }
@@ -938,6 +1019,14 @@ struct CCUsageResponse: Decodable {
             return values.isEmpty ? nil : values.reduce(0, saturatingAdd)
         }
         let costs = rows.compactMap(\.totalCost)
+        let hasModelsUsed = rows.contains { $0.modelsUsed != nil }
+        let modelsUsed: [String]? = hasModelsUsed
+            ? Array(Set(rows.flatMap { $0.modelsUsed ?? [] })).sorted()
+            : nil
+        let hasModelBreakdowns = rows.contains { $0.modelBreakdowns != nil }
+        let modelBreakdowns: [CCUsageModelRow]? = hasModelBreakdowns
+            ? rows.flatMap { $0.modelBreakdowns ?? [] }
+            : nil
         return CCUsageAgentRow(
             agent: "all",
             inputTokens: total(\.inputTokens),
@@ -946,7 +1035,8 @@ struct CCUsageResponse: Decodable {
             cacheReadTokens: total(\.cacheReadTokens),
             totalTokens: total(\.totalTokens),
             totalCost: costs.isEmpty ? nil : costs.reduce(0, +),
-            modelBreakdowns: rows.flatMap { $0.modelBreakdowns ?? [] }
+            modelsUsed: modelsUsed,
+            modelBreakdowns: modelBreakdowns
         )
     }
 
@@ -966,6 +1056,7 @@ struct CCUsageDailyRow: Decodable {
     let cacheReadTokens: Int64?
     let totalTokens: Int64?
     let totalCost: Double?
+    let modelsUsed: [String]?
     let modelBreakdowns: [CCUsageModelRow]?
 }
 
@@ -979,6 +1070,7 @@ struct CCUsageMonthlyRow: Decodable {
     let cacheReadTokens: Int64?
     let totalTokens: Int64?
     let totalCost: Double?
+    let modelsUsed: [String]?
     let modelBreakdowns: [CCUsageModelRow]?
 }
 
@@ -990,6 +1082,7 @@ struct CCUsageAgentRow: Decodable {
     let cacheReadTokens: Int64?
     let totalTokens: Int64?
     let totalCost: Double?
+    let modelsUsed: [String]?
     let modelBreakdowns: [CCUsageModelRow]?
 }
 
@@ -1013,6 +1106,84 @@ struct CCUsageTotals: Decodable {
 }
 
 enum UsageSnapshotBuilder {
+    static let unattributedCostEpsilon = 1e-9
+
+    struct UnattributedResidual {
+        let tokens: TokenTotals
+        let cost: Double
+
+        var isEmpty: Bool {
+            tokens.totalTokens == 0 && cost == 0
+        }
+    }
+
+    /// Extracts model-less usage (tokens and upstream recorded cost) for one
+    /// agent row when `modelBreakdowns` is explicitly present, every declared
+    /// `modelsUsed` name appears in `modelBreakdowns`, and row totals cover
+    /// the model breakdowns component-wise. Returns `nil` when the row lacks a
+    /// breakdown section or contradicts its breakdown so reconciliation rejects
+    /// malformed reports instead of disguising dropped models as unattributed.
+    static func unattributedResidual(
+        for agentRow: CCUsageAgentRow,
+        fallbackModelsUsed: [String]? = nil
+    ) -> UnattributedResidual? {
+        guard let modelBreakdowns = agentRow.modelBreakdowns else { return nil }
+
+        let breakdownNames = Set(modelBreakdowns.compactMap { row -> String? in
+            guard let name = row.modelName, !name.isEmpty else { return nil }
+            return name
+        })
+        if let modelsUsed = agentRow.modelsUsed ?? fallbackModelsUsed {
+            let declaredNames = Set(modelsUsed.filter { !$0.isEmpty })
+            guard declaredNames.isSubset(of: breakdownNames) else { return nil }
+        }
+
+        let rowTokens = TokenTotals(
+            inputTokens: agentRow.inputTokens ?? 0,
+            outputTokens: agentRow.outputTokens ?? 0,
+            cacheCreationTokens: agentRow.cacheCreationTokens ?? 0,
+            cacheReadTokens: agentRow.cacheReadTokens ?? 0
+        )
+        let attributedTokens = modelBreakdowns.reduce(TokenTotals.zero) { partial, modelRow in
+            guard let name = modelRow.modelName, !name.isEmpty else { return partial }
+            return partial + TokenTotals(
+                inputTokens: modelRow.inputTokens ?? 0,
+                outputTokens: modelRow.outputTokens ?? 0,
+                cacheCreationTokens: modelRow.cacheCreationTokens ?? 0,
+                cacheReadTokens: modelRow.cacheReadTokens ?? 0
+            )
+        }
+
+        guard rowTokens.inputTokens >= attributedTokens.inputTokens,
+              rowTokens.outputTokens >= attributedTokens.outputTokens,
+              rowTokens.cacheCreationTokens >= attributedTokens.cacheCreationTokens,
+              rowTokens.cacheReadTokens >= attributedTokens.cacheReadTokens else {
+            return nil
+        }
+
+        let residualTokens = TokenTotals(
+            inputTokens: rowTokens.inputTokens - attributedTokens.inputTokens,
+            outputTokens: rowTokens.outputTokens - attributedTokens.outputTokens,
+            cacheCreationTokens: rowTokens.cacheCreationTokens - attributedTokens.cacheCreationTokens,
+            cacheReadTokens: rowTokens.cacheReadTokens - attributedTokens.cacheReadTokens
+        )
+
+        let backendAttributedCost = modelBreakdowns.reduce(0.0) { partial, modelRow in
+            guard let name = modelRow.modelName, !name.isEmpty else { return partial }
+            guard let cost = modelRow.cost, cost.isFinite, cost > 0 else { return partial }
+            return partial + cost
+        }
+        if let explicitTotalCost = agentRow.totalCost, explicitTotalCost.isFinite,
+           backendAttributedCost > explicitTotalCost + unattributedCostEpsilon {
+            return nil
+        }
+        let rawRowCost = (agentRow.totalCost?.isFinite == true) ? max(0, agentRow.totalCost ?? 0) : 0
+        let rawResidualCost = rawRowCost - backendAttributedCost
+        let residualCost = rawResidualCost > unattributedCostEpsilon ? rawResidualCost : 0
+
+        return UnattributedResidual(tokens: residualTokens, cost: residualCost)
+    }
+
     static func make(
         from response: CCUsageResponse,
         pricingUpdatedAt: Date?,
@@ -1020,6 +1191,7 @@ enum UsageSnapshotBuilder {
     ) -> UsageSnapshot {
         var days: [DailyUsage] = []
         var dailyModels: [String: DailyModelUsage] = [:]
+        var unattributedUsage: [String: DailyUnattributedUsage] = [:]
         var agents: [String: AgentUsage] = [:]
         var models: [String: ModelUsage] = [:]
         var unknownModels = Set<String>()
@@ -1032,11 +1204,6 @@ enum UsageSnapshotBuilder {
                 cacheCreationTokens: row.cacheCreationTokens ?? 0,
                 cacheReadTokens: row.cacheReadTokens ?? 0
             )
-            let rowModels = row.agents?.flatMap { $0.modelBreakdowns ?? [] } ?? row.modelBreakdowns ?? []
-            let knownRowCost = rowModels.compactMap(knownCost).reduce(0, +)
-            let dayCost = rowModels.isEmpty ? (row.totalCost ?? 0) : knownRowCost
-            days.append(DailyUsage(period: period, tokens: rowTokens, estimatedCost: dayCost))
-
             let agentRows = row.agents ?? [CCUsageAgentRow(
                 agent: row.agent,
                 inputTokens: row.inputTokens,
@@ -1045,8 +1212,13 @@ enum UsageSnapshotBuilder {
                 cacheReadTokens: row.cacheReadTokens,
                 totalTokens: row.totalTokens,
                 totalCost: row.totalCost,
+                modelsUsed: row.modelsUsed,
                 modelBreakdowns: row.modelBreakdowns
             )]
+
+            var dayAttributedCost = 0.0
+            var dayUnattributedCost = 0.0
+            var sawExplicitBreakdown = false
 
             for agentRow in agentRows {
                 let agentName = agentRow.agent ?? row.agent ?? "unknown"
@@ -1057,8 +1229,31 @@ enum UsageSnapshotBuilder {
                     cacheCreationTokens: agentRow.cacheCreationTokens ?? 0,
                     cacheReadTokens: agentRow.cacheReadTokens ?? 0
                 )
+                if agentRow.modelBreakdowns != nil {
+                    sawExplicitBreakdown = true
+                }
                 let agentModels = agentRow.modelBreakdowns ?? []
-                agentUsage.estimatedCost += agentModels.compactMap(knownCost).reduce(0, +)
+                let agentModelCost = agentModels.compactMap(knownCost).reduce(0, +)
+                agentUsage.estimatedCost += agentModelCost
+                dayAttributedCost += agentModelCost
+
+                if let residual = unattributedResidual(
+                    for: agentRow,
+                    fallbackModelsUsed: row.agents == nil ? row.modelsUsed : nil
+                ), !residual.isEmpty {
+                    agentUsage.estimatedCost += residual.cost
+                    dayUnattributedCost += residual.cost
+                    let unattributedKey = "\(period)::\(agentName)"
+                    var entry = unattributedUsage[unattributedKey] ?? DailyUnattributedUsage(
+                        period: period,
+                        agent: agentName,
+                        tokens: .zero,
+                        estimatedCost: 0
+                    )
+                    entry.tokens += residual.tokens
+                    entry.estimatedCost += residual.cost
+                    unattributedUsage[unattributedKey] = entry
+                }
                 agents[agentName] = agentUsage
 
                 for modelRow in agentModels {
@@ -1106,6 +1301,11 @@ enum UsageSnapshotBuilder {
                     dailyModels[dailyKey] = dailyModel
                 }
             }
+
+            let dayCost = sawExplicitBreakdown
+                ? (dayAttributedCost + dayUnattributedCost)
+                : max(0, row.totalCost ?? 0)
+            days.append(DailyUsage(period: period, tokens: rowTokens, estimatedCost: dayCost))
         }
 
         let totalTokens = days.reduce(TokenTotals.zero) { $0 + $1.tokens }
@@ -1126,6 +1326,7 @@ enum UsageSnapshotBuilder {
             queryScope: queryScope,
             days: days.sorted { $0.period < $1.period },
             dailyModels: dailyModels.values.sorted { $0.id < $1.id },
+            unattributedUsage: unattributedUsage.values.sorted { $0.id < $1.id },
             agents: agents.values.sorted { $0.estimatedCost > $1.estimatedCost },
             models: models.values.sorted { $0.estimatedCost > $1.estimatedCost },
             totalTokens: totalTokens,
@@ -1154,6 +1355,7 @@ enum UsageSnapshotBuilder {
         var explicitTotalTokens: Int64?
         var fallbackTotalTokens: Int64 = 0
         var fallbackCost = 0.0
+        var unattributedCost = 0.0
         var sawModelBreakdown = false
 
         for row in rows {
@@ -1169,6 +1371,7 @@ enum UsageSnapshotBuilder {
                 cacheReadTokens: row.cacheReadTokens,
                 totalTokens: row.totalTokens,
                 totalCost: row.totalCost,
+                modelsUsed: row.modelsUsed,
                 modelBreakdowns: row.modelBreakdowns
             )
             let agentRows = row.agents?.isEmpty == false ? row.agents! : [fallbackAgent]
@@ -1176,15 +1379,26 @@ enum UsageSnapshotBuilder {
                 saturatingAdd(partial, tokenTotal(for: agent))
             }
 
-            let modelRows = agentRows.flatMap { agent in
-                (agent.modelBreakdowns ?? []).map { (agent: agent.agent ?? row.agent ?? "unknown", model: $0) }
-            }
-            if modelRows.isEmpty {
+            let hasExplicitBreakdown = agentRows.contains { $0.modelBreakdowns != nil }
+            if !hasExplicitBreakdown {
                 fallbackCost += max(0, row.totalCost ?? 0)
                 continue
             }
 
             sawModelBreakdown = true
+            for agent in agentRows {
+                if let residual = unattributedResidual(
+                    for: agent,
+                    fallbackModelsUsed: row.agents?.isEmpty == false ? nil : row.modelsUsed
+                ) {
+                    unattributedCost += residual.cost
+                }
+            }
+
+            let modelRows = agentRows.flatMap { agent in
+                (agent.modelBreakdowns ?? []).map { (agent: agent.agent ?? row.agent ?? "unknown", model: $0) }
+            }
+
             for (agentName, modelRow) in modelRows {
                 guard let modelName = modelRow.modelName, !modelName.isEmpty else { continue }
                 let key = "\(agentName)::\(modelName)"
@@ -1213,7 +1427,7 @@ enum UsageSnapshotBuilder {
 
         let sortedModels = models.values.sorted { $0.id < $1.id }
         let estimatedCost = sawModelBreakdown
-            ? sortedModels.reduce(0) { $0 + $1.estimatedCost }
+            ? (sortedModels.reduce(0) { $0 + $1.estimatedCost } + unattributedCost)
             : fallbackCost
         let totalTokens = explicitTotalTokens ?? max(
             fallbackTotalTokens,
@@ -1265,20 +1479,37 @@ enum UsageSnapshotBuilder {
         }
 
         return rowsToAggregate.reduce(0) { partial, row in
-            let rowModels: [CCUsageModelRow]
-            if let agents = row.agents, !agents.isEmpty {
-                rowModels = agents.flatMap { $0.modelBreakdowns ?? [] }
-            } else {
-                rowModels = row.modelBreakdowns ?? []
+            let fallbackAgent = CCUsageAgentRow(
+                agent: row.agent,
+                inputTokens: row.inputTokens,
+                outputTokens: row.outputTokens,
+                cacheCreationTokens: row.cacheCreationTokens,
+                cacheReadTokens: row.cacheReadTokens,
+                totalTokens: row.totalTokens,
+                totalCost: row.totalCost,
+                modelsUsed: row.modelsUsed,
+                modelBreakdowns: row.modelBreakdowns
+            )
+            let agentRows = row.agents?.isEmpty == false ? row.agents! : [fallbackAgent]
+            guard agentRows.contains(where: { $0.modelBreakdowns != nil }) else {
+                return partial + max(0, row.totalCost ?? 0)
             }
+            let rowModels = agentRows.flatMap { $0.modelBreakdowns ?? [] }
             let knownRowCost = rowModels.compactMap(knownCost).reduce(0, +)
-            let cost = rowModels.isEmpty ? max(0, row.totalCost ?? 0) : knownRowCost
-            return partial + cost
+            let unattributedCost = agentRows.reduce(0.0) { acc, agentRow in
+                let residual = unattributedResidual(
+                    for: agentRow,
+                    fallbackModelsUsed: row.agents?.isEmpty == false ? nil : row.modelsUsed
+                )
+                return acc + (residual?.cost ?? 0)
+            }
+            return partial + knownRowCost + unattributedCost
         }
     }
 
     private static func knownCost(_ row: CCUsageModelRow) -> Double? {
-        guard let cost = row.cost, cost > 0 else { return nil }
+        guard let name = row.modelName, !name.isEmpty else { return nil }
+        guard let cost = row.cost, cost.isFinite, cost > 0 else { return nil }
         return cost
     }
 
