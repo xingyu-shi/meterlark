@@ -514,11 +514,15 @@ final class MonitorStore: ObservableObject {
             self.snapshot = .empty
         }
         if pluginHost != nil {
+            pluginHost?.notificationSink = notificationCoordinator
             pluginHost?.onChange = { [weak self] snapshots in
                 self?.pluginStates = snapshots
                 self?.refreshDashboardLayoutSettingsWindow()
                 self?.refreshDashboardPreviewWindow()
             }
+        }
+        notificationCoordinator.onChange = { [weak self] events in
+            self?.notificationEvents = events
         }
         if externalPluginRegistry != nil {
             // Discovery at launch must respect the persisted catalog deadline;
@@ -945,6 +949,16 @@ final class MonitorStore: ObservableObject {
     /// or any view, keeping notification persistence source-independent.
     var notificationFeedSink: any NotificationFeedSink {
         notificationFeedCoordinator
+    }
+
+    func notificationSourceDisplayName(for event: NotificationFeedEvent) -> String? {
+        if let manifest = externalPlugins.first(where: { $0.id == event.sourceID })?.manifest {
+            return manifest.localizedDisplayName(for: settings.language)
+        }
+        if let manifest = pluginStates.first(where: { $0.id == event.sourceID })?.manifest {
+            return manifest.localizedDisplayName(for: settings.language)
+        }
+        return nil
     }
 
     var externalPluginManagementAvailable: Bool {
@@ -3972,9 +3986,14 @@ final class MonitorStore: ObservableObject {
         guard let window = dashboardPreviewWindow, dashboardLayoutDraft != nil,
               height.isFinite, height > 0,
               abs(window.contentLayoutRect.height - height) > 0.5 else { return }
-        let top = window.frame.maxY
-        window.setContentSize(NSSize(width: CGFloat(settings.interfaceTextSize.popoverWidth), height: height))
-        window.setFrameOrigin(NSPoint(x: window.frame.minX, y: top - window.frame.height))
+        let content = window.contentRect(forFrameRect: window.frame)
+        let targetContent = NSRect(
+            x: content.minX,
+            y: content.maxY - CGFloat(height),
+            width: CGFloat(settings.interfaceTextSize.popoverWidth),
+            height: CGFloat(height)
+        )
+        window.setFrame(window.frameRect(forContentRect: targetContent), display: true)
     }
 
     private func refreshDashboardLayoutSettingsWindow() {

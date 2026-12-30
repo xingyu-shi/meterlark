@@ -21,6 +21,11 @@ struct PluginRuntimeState: Equatable, Sendable {
     let updatedAt: Date?
 }
 
+struct PluginDashboardRefreshResult: Equatable, Sendable {
+    let state: PluginRuntimeState
+    let notifications: [NotificationFeedEvent]
+}
+
 actor PluginDashboardRuntime {
     private let provider: any DashboardPluginProvider
     private let loader: DashboardPluginProviderLoader
@@ -47,6 +52,13 @@ actor PluginDashboardRuntime {
         now: Date = Date(),
         language: AppLanguage = .english
     ) async -> PluginRuntimeState {
+        await refreshWithNotifications(now: now, language: language).state
+    }
+
+    func refreshWithNotifications(
+        now: Date = Date(),
+        language: AppLanguage = .english
+    ) async -> PluginDashboardRefreshResult {
         state = PluginRuntimeState(
             pluginID: provider.manifest.id,
             phase: .loading,
@@ -56,6 +68,7 @@ actor PluginDashboardRuntime {
             updatedAt: lastSuccessfulAt
         )
 
+        var emittedNotifications: [NotificationFeedEvent] = []
         do {
             let document = try await loader.loadDocument(from: provider)
             let dashboard = try document.makeModel(for: provider.manifest, language: language)
@@ -83,6 +96,9 @@ actor PluginDashboardRuntime {
                 message: dashboard.lifecycle.message?.text,
                 updatedAt: lastSuccessfulAt
             )
+            emittedNotifications = dashboard.notifications.map {
+                $0.makeFeedEvent(pluginID: provider.manifest.id, fallbackDate: now)
+            }
         } catch {
             let message = Self.safeMessage(for: error)
             if let lastSuccessfulDashboard {
@@ -105,7 +121,7 @@ actor PluginDashboardRuntime {
                 )
             }
         }
-        return state
+        return PluginDashboardRefreshResult(state: state, notifications: emittedNotifications)
     }
 
     private static func safeMessage(for error: Error) -> String {

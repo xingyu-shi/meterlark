@@ -16,6 +16,7 @@ struct ModelCatalogDashboardView: View {
                     Text(statusLabel)
                         .appFont(.metadataEmphasis)
                         .foregroundStyle(statusColor)
+                        .animation(.easeOut(duration: 0.22), value: store.modelCatalogStatus.phase)
                 }
                 HStack(spacing: 18) {
                     summaryValue(copy.modelCatalogRecordCount, value: "\(store.modelCatalogStatus.recordCount)")
@@ -49,6 +50,8 @@ struct ModelCatalogDashboardView: View {
             Text(value)
                 .appFont(.bodyEmphasis)
                 .foregroundStyle(AppWindowTheme.primary)
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.32), value: value)
         }
     }
 

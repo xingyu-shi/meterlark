@@ -89,12 +89,14 @@ struct MetricTileModel: Equatable, Identifiable, Sendable {
 struct MetricGridModel: Equatable, Sendable {
     let columns: Int
     let tiles: [MetricTileModel]
+    let layoutTitle: String?
 
-    init?(columns: Int, tiles: [MetricTileModel]) {
+    init?(columns: Int, tiles: [MetricTileModel], layoutTitle: String? = nil) {
         guard columns > 0 else { return nil }
         guard Set(tiles.map(\.id)).count == tiles.count else { return nil }
         self.columns = columns
         self.tiles = tiles
+        self.layoutTitle = layoutTitle
     }
 }
 

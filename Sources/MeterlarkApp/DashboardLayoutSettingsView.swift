@@ -64,6 +64,7 @@ struct DashboardLayoutSettingsView: View {
                         }
                     }
                 }
+                .animation(DashboardPreviewDragState.animation, value: draft.layout.componentOrder)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -166,6 +167,7 @@ struct DashboardLayoutSettingsView: View {
                     .labelsHidden()
                 }
                 .padding(.leading, 24)
+                .transition(.opacity)
             }
         }
         .padding(14)
@@ -220,6 +222,7 @@ struct DashboardLayoutSettingsView: View {
                 .pickerStyle(.menu)
                 .frame(maxWidth: 180, alignment: .leading)
                 .padding(.leading, 24)
+                .transition(.opacity)
             }
         }
         .padding(14)
@@ -270,7 +273,9 @@ struct DashboardLayoutSettingsView: View {
     }
 
     private func setVisible(_ visible: Bool, componentID: String) {
-        draft.setVisible(visible, componentID: componentID)
+        withAnimation(DashboardPreviewDragState.animation) {
+            draft.setVisible(visible, componentID: componentID)
+        }
     }
 
     private func setColumns(
@@ -286,7 +291,9 @@ struct DashboardLayoutSettingsView: View {
         guard let index = draft.layout.componentOrder.firstIndex(of: componentID) else { return }
         let destination = index + offset
         guard draft.layout.componentOrder.indices.contains(destination) else { return }
-        draft.move(componentID, to: draft.layout.componentOrder[destination])
+        withAnimation(DashboardPreviewDragState.animation) {
+            _ = draft.move(componentID, to: draft.layout.componentOrder[destination])
+        }
     }
 
     private func save() {
@@ -304,7 +311,9 @@ struct DashboardLayoutSettingsView: View {
 
     private func reset() {
         do {
-            try onReset()
+            try withAnimation(DashboardPreviewDragState.animation) {
+                try onReset()
+            }
             customPopoverHeightText = Self.heightText(Self.resolvedCustomPopoverHeight(draft.popoverHeight))
             errorMessage = nil
             savedMessage = copy.layoutSaved
@@ -330,11 +339,13 @@ struct DashboardLayoutSettingsView: View {
     }
 
     private func setHeightMode(_ mode: DashboardHeightMode) {
-        switch mode {
-        case .fitContent:
-            setPopoverHeight(MonitorSettings.compactPopoverHeight)
-        case .fixed:
-            setPopoverHeight(Self.resolvedCustomPopoverHeight(fixedPopoverHeight))
+        withAnimation(DashboardPreviewDragState.animation) {
+            switch mode {
+            case .fitContent:
+                setPopoverHeight(MonitorSettings.compactPopoverHeight)
+            case .fixed:
+                setPopoverHeight(Self.resolvedCustomPopoverHeight(fixedPopoverHeight))
+            }
         }
     }
 

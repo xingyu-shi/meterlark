@@ -12,6 +12,7 @@ enum PluginDashboardLimits {
     static let maximumMetricTiles = 16
     static let maximumMetricColumns = 4
     static let maximumProgressItems = 64
+    static let maximumNotifications = 32
 }
 
 enum PluginDashboardValidationError: Error, Equatable, Sendable {
@@ -26,6 +27,7 @@ enum PluginDashboardValidationError: Error, Equatable, Sendable {
     case limitExceeded(String, Int)
     case missingLifecycleMessage
     case invalidBlock(String)
+    case invalidNotification(String)
 }
 
 extension PluginDashboardValidationError: LocalizedError {
@@ -53,6 +55,8 @@ extension PluginDashboardValidationError: LocalizedError {
             return "A non-ready lifecycle state requires a message."
         case let .invalidBlock(path):
             return "Invalid dashboard block at \(path)."
+        case let .invalidNotification(path):
+            return "Invalid dashboard notification at \(path)."
         }
     }
 }
@@ -367,11 +371,25 @@ struct PluginMetricTilePayload: Codable, Equatable, Identifiable, Sendable {
 
 struct PluginMetricGridPayload: Codable, Equatable, Identifiable, Sendable {
     let id: String
+    let title: PluginTextPayload?
     let columns: Int
     let tiles: [PluginMetricTilePayload]
 
+    init(
+        id: String,
+        title: PluginTextPayload? = nil,
+        columns: Int,
+        tiles: [PluginMetricTilePayload]
+    ) {
+        self.id = id
+        self.title = title
+        self.columns = columns
+        self.tiles = tiles
+    }
+
     func makeModel(path: String, language: AppLanguage = .english) throws -> MetricGridModel {
         try PluginDashboardFieldValidation.identifier(id, path: "\(path).id")
+        let titleModel = try title?.makeModel(path: "\(path).title", language: language)
         guard (1...PluginDashboardLimits.maximumMetricColumns).contains(columns) else {
             throw PluginDashboardValidationError.invalidBlock("\(path).columns")
         }
@@ -384,7 +402,7 @@ struct PluginMetricGridPayload: Codable, Equatable, Identifiable, Sendable {
         let models = try tiles.enumerated().map { index, tile in
             try tile.makeModel(path: "\(path).tiles[\(index)]", language: language)
         }
-        guard let model = MetricGridModel(columns: columns, tiles: models) else {
+        guard let model = MetricGridModel(columns: columns, tiles: models, layoutTitle: titleModel?.text) else {
             if Set(models.map(\.id)).count != models.count {
                 throw PluginDashboardValidationError.duplicateIdentifier("\(path).tiles")
             }
@@ -625,6 +643,7 @@ enum PluginDashboardBlockPayload: Codable, Equatable, Identifiable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case type
         case id
+        case title
         case columns
         case tiles
         case header
@@ -652,6 +671,7 @@ enum PluginDashboardBlockPayload: Codable, Equatable, Identifiable, Sendable {
         case let .metricGrid(block):
             try container.encode("metricGrid", forKey: .type)
             try container.encode(block.id, forKey: .id)
+            try container.encodeIfPresent(block.title, forKey: .title)
             try container.encode(block.columns, forKey: .columns)
             try container.encode(block.tiles, forKey: .tiles)
         case let .progressList(block):
@@ -680,11 +700,164 @@ enum PluginDashboardBlockPayload: Codable, Equatable, Identifiable, Sendable {
 
 }
 
+struct PluginNotificationPayload: Codable, Equatable, Identifiable, Sendable {
+    let id: String
+    let type: String
+    let severity: NotificationSeverity
+    let category: PluginLocalizedText?
+    let title: PluginLocalizedText
+    let body: PluginLocalizedText
+    let createdAt: Double?
+
+    init(
+        id: String,
+        type: String,
+        severity: NotificationSeverity = .info,
+        category: PluginLocalizedText? = nil,
+        title: PluginLocalizedText,
+        body: PluginLocalizedText,
+        createdAt: Double? = nil
+    ) {
+        self.id = id
+        self.type = type
+        self.severity = severity
+        self.category = category
+        self.title = title
+        self.body = body
+        self.createdAt = createdAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case type
+        case severity
+        case category
+        case title
+        case body
+        case createdAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        type = try container.decode(String.self, forKey: .type)
+        severity = try container.decodeIfPresent(NotificationSeverity.self, forKey: .severity) ?? .info
+        category = try container.decodeIfPresent(PluginLocalizedText.self, forKey: .category)
+        title = try container.decode(PluginLocalizedText.self, forKey: .title)
+        body = try container.decode(PluginLocalizedText.self, forKey: .body)
+        createdAt = try container.decodeIfPresent(Double.self, forKey: .createdAt)
+    }
+
+    func makeModel(path: String) throws -> PluginNotificationModel {
+        let allowedID = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-")
+        guard !id.isEmpty,
+              id.utf8.count <= 128,
+              id.unicodeScalars.allSatisfy(allowedID.contains) else {
+            throw PluginDashboardValidationError.invalidIdentifier("\(path).id")
+        }
+        guard NotificationEventType.isValid(type) else {
+            throw PluginDashboardValidationError.invalidNotification("\(path).type")
+        }
+        guard PluginLocalizedTextValidation.invalidPath(
+            title,
+            path: "\(path).title",
+            maximumUTF8Length: NotificationFeedStore.maximumTitleUTF8Length,
+            trimWhitespace: true
+        ) == nil else {
+            throw PluginDashboardValidationError.invalidText("\(path).title")
+        }
+        guard PluginLocalizedTextValidation.invalidPath(
+            body,
+            path: "\(path).body",
+            maximumUTF8Length: NotificationFeedStore.maximumBodyUTF8Length,
+            trimWhitespace: true
+        ) == nil else {
+            throw PluginDashboardValidationError.invalidText("\(path).body")
+        }
+        if let category,
+           PluginLocalizedTextValidation.invalidPath(
+               category,
+               path: "\(path).category",
+               maximumUTF8Length: NotificationFeedStore.maximumCategoryUTF8Length,
+               trimWhitespace: true
+           ) != nil {
+            throw PluginDashboardValidationError.invalidText("\(path).category")
+        }
+        let createdDate: Date?
+        if let createdAt {
+            guard createdAt.isFinite, createdAt > 0 else {
+                throw PluginDashboardValidationError.invalidNumericValue("\(path).createdAt")
+            }
+            createdDate = Date(timeIntervalSince1970: createdAt)
+        } else {
+            createdDate = nil
+        }
+
+        return PluginNotificationModel(
+            id: id,
+            type: NotificationEventType(type),
+            severity: severity,
+            category: category,
+            title: title,
+            body: body,
+            createdAt: createdDate
+        )
+    }
+}
+
+struct PluginNotificationModel: Equatable, Identifiable, Sendable {
+    let id: String
+    let type: NotificationEventType
+    let severity: NotificationSeverity
+    let category: PluginLocalizedText?
+    let title: PluginLocalizedText
+    let body: PluginLocalizedText
+    let createdAt: Date?
+
+    func makeFeedEvent(pluginID: String, fallbackDate: Date) -> NotificationFeedEvent {
+        NotificationFeedEvent(
+            id: NotificationFeedEvent.stableID(
+                sourceKind: .plugin,
+                sourceID: pluginID,
+                type: type,
+                occurrenceKey: id
+            ),
+            sourceID: pluginID,
+            sourceKind: .plugin,
+            type: type,
+            severity: severity,
+            title: title.fallback,
+            body: body.fallback,
+            localizedTitle: title.translations.isEmpty ? nil : title,
+            localizedBody: body.translations.isEmpty ? nil : body,
+            localizedCategory: category,
+            createdAt: createdAt ?? fallbackDate,
+            isRead: false,
+            isDismissed: false
+        )
+    }
+}
+
 struct PluginDashboardDocument: Codable, Equatable, Sendable {
     let protocolVersion: Int
     let pluginID: String
     let lifecycle: PluginLifecyclePayload
     let blocks: [PluginDashboardBlockPayload]
+    let notifications: [PluginNotificationPayload]?
+
+    init(
+        protocolVersion: Int,
+        pluginID: String,
+        lifecycle: PluginLifecyclePayload,
+        blocks: [PluginDashboardBlockPayload],
+        notifications: [PluginNotificationPayload]? = nil
+    ) {
+        self.protocolVersion = protocolVersion
+        self.pluginID = pluginID
+        self.lifecycle = lifecycle
+        self.blocks = blocks
+        self.notifications = notifications
+    }
 
     func makeModel(
         for manifest: PluginManifest,
@@ -710,10 +883,26 @@ struct PluginDashboardDocument: Codable, Equatable, Sendable {
         guard Set(blockModels.map(\.id)).count == blockModels.count else {
             throw PluginDashboardValidationError.duplicateIdentifier("blocks")
         }
+
+        let notificationPayloads = notifications ?? []
+        guard notificationPayloads.count <= PluginDashboardLimits.maximumNotifications else {
+            throw PluginDashboardValidationError.limitExceeded(
+                "notifications",
+                PluginDashboardLimits.maximumNotifications
+            )
+        }
+        let notificationModels = try notificationPayloads.enumerated().map { index, item in
+            try item.makeModel(path: "notifications[\(index)]")
+        }
+        guard Set(notificationModels.map(\.id)).count == notificationModels.count else {
+            throw PluginDashboardValidationError.duplicateIdentifier("notifications")
+        }
+
         return PluginDashboardModel(
             pluginID: pluginID,
             lifecycle: try lifecycle.makeModel(language: language),
-            blocks: blockModels
+            blocks: blockModels,
+            notifications: notificationModels
         )
     }
 }
@@ -722,6 +911,19 @@ struct PluginDashboardModel: Equatable, Sendable {
     let pluginID: String
     let lifecycle: PluginLifecycleModel
     let blocks: [PluginDashboardBlockModel]
+    let notifications: [PluginNotificationModel]
+
+    init(
+        pluginID: String,
+        lifecycle: PluginLifecycleModel,
+        blocks: [PluginDashboardBlockModel],
+        notifications: [PluginNotificationModel] = []
+    ) {
+        self.pluginID = pluginID
+        self.lifecycle = lifecycle
+        self.blocks = blocks
+        self.notifications = notifications
+    }
 }
 
 enum PluginDashboardBlockModel: Equatable, Identifiable, Sendable {

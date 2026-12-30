@@ -3,9 +3,59 @@ import Charts
 import SwiftUI
 
 private extension View {
-    func numericValueTransition<Value: Equatable>(value: Value) -> some View {
+    func numericValueTransition<Value: Equatable>(value: Value, duration: Double = 0.32) -> some View {
         contentTransition(.numericText())
-            .animation(.easeInOut(duration: 0.55), value: value)
+            .animation(.easeOut(duration: duration), value: value)
+    }
+}
+
+private enum ChartMotion {
+    static let panelResize = PopoverMotion.swiftUIResize
+    static let chartUpdate = Animation.easeInOut(duration: 0.30)
+    static let hoverGlide = Animation.interactiveSpring(response: 0.15, dampingFraction: 0.88)
+    static let pinGlide = Animation.spring(response: 0.24, dampingFraction: 0.86)
+    static let hoverFade = Animation.easeOut(duration: 0.13)
+    static let previewSwap = Animation.easeOut(duration: 0.16)
+}
+
+@MainActor
+private final class PopoverHeightDriverStore: ObservableObject {
+    let driver = PopoverHeightDriver()
+}
+
+private struct PopoverAnimatedFrame<Content: View>: View {
+    @ObservedObject var driver: PopoverHeightDriver
+    let width: CGFloat
+    let targetHeight: Double
+    let isWindowManaged: Bool
+    let content: Content
+
+    init(
+        driver: PopoverHeightDriver,
+        width: CGFloat,
+        targetHeight: Double,
+        isWindowManaged: Bool,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.driver = driver
+        self.width = width
+        self.targetHeight = targetHeight
+        self.isWindowManaged = isWindowManaged
+        self.content = content()
+    }
+
+    var body: some View {
+        let activeHeight = isWindowManaged ? (driver.displayedHeight ?? targetHeight) : targetHeight
+        content
+            .frame(width: width, height: CGFloat(activeHeight), alignment: .top)
+    }
+}
+
+private struct DetailPanelNaturalHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
     }
 }
 
@@ -43,6 +93,7 @@ struct MonitorPopover: View {
     @State private var measuredContentHeight: Double?
     @State private var maximumVisibleHeight: Double?
     @StateObject private var componentDrag = DashboardPreviewDragState()
+    @StateObject private var heightDriverStore = PopoverHeightDriverStore()
 
     init(
         store: MonitorStore,
@@ -75,42 +126,45 @@ struct MonitorPopover: View {
     }
 
     var body: some View {
-        ScrollView(.vertical, showsIndicators: shouldShowScrollIndicator) {
-            VStack(alignment: .leading, spacing: CGFloat(store.settings.interfaceTextSize.sectionSpacing)) {
-                header
-                if let appUpdater {
-                    AppUpdateNotice(updater: appUpdater, copy: copy)
-                }
-                ForEach(store.visibleDashboardComponents(for: layoutOverride)) { component in
-                    if let editingDraft {
-                        EditableDashboardComponent(component: component, draft: editingDraft, drag: componentDrag, copy: copy) {
+        PopoverAnimatedFrame(
+            driver: heightDriverStore.driver,
+            width: CGFloat(store.settings.interfaceTextSize.popoverWidth),
+            targetHeight: resolvedPopoverHeight,
+            isWindowManaged: onHeightChange == nil
+        ) {
+            ScrollView(.vertical, showsIndicators: shouldShowScrollIndicator) {
+                VStack(alignment: .leading, spacing: CGFloat(store.settings.interfaceTextSize.sectionSpacing)) {
+                    header
+                    if let appUpdater {
+                        AppUpdateNotice(updater: appUpdater, copy: copy)
+                            .transition(.opacity)
+                    }
+                    ForEach(store.visibleDashboardComponents(for: layoutOverride)) { component in
+                        if let editingDraft {
+                            EditableDashboardComponent(component: component, draft: editingDraft, drag: componentDrag, copy: copy) {
+                                dashboardComponentView(component)
+                            }
+                        } else {
                             dashboardComponentView(component)
                         }
-                    } else {
-                        dashboardComponentView(component)
                     }
+                    footer
                 }
-                footer
-            }
-            .coordinateSpace(name: DashboardPreviewDragState.coordinateSpace)
-            .onPreferenceChange(DashboardComponentFramesKey.self) { frames in
-                if componentDrag.frames != frames { componentDrag.frames = frames }
-            }
-            .padding(CGFloat(store.settings.interfaceTextSize.contentPadding))
-            .background {
-                GeometryReader { geometry in
-                    Color.clear.preference(
-                        key: PopoverContentHeightKey.self,
-                        value: ceil(geometry.size.height)
-                    )
+                .coordinateSpace(name: DashboardPreviewDragState.coordinateSpace)
+                .onPreferenceChange(DashboardComponentFramesKey.self) { frames in
+                    if componentDrag.frames != frames { componentDrag.frames = frames }
+                }
+                .padding(CGFloat(store.settings.interfaceTextSize.contentPadding))
+                .background {
+                    GeometryReader { geometry in
+                        Color.clear.preference(
+                            key: PopoverContentHeightKey.self,
+                            value: ceil(geometry.size.height)
+                        )
+                    }
                 }
             }
         }
-        .frame(
-            width: CGFloat(store.settings.interfaceTextSize.popoverWidth),
-            height: CGFloat(resolvedPopoverHeight),
-            alignment: .top
-        )
         .background(AppSurfaceBackground(style: store.settings.surfaceStyle))
         .background(WindowAppearanceBridge(
             appearance: store.settings.appearance,
@@ -121,7 +175,8 @@ struct MonitorPopover: View {
         .environment(\.appSurfaceStyle, store.settings.surfaceStyle)
         .background(PopoverWindowSizer(
             // The dashboard layout preview window is resized by its owner.
-            windowHeight: onHeightChange == nil ? resolvedPopoverHeight : nil
+            windowHeight: onHeightChange == nil ? resolvedPopoverHeight : nil,
+            heightDriver: onHeightChange == nil ? heightDriverStore.driver : nil
         ) { height in
             if maximumVisibleHeight != height {
                 maximumVisibleHeight = height
@@ -209,8 +264,10 @@ struct MonitorPopover: View {
                     .appFont(.caption)
                     .foregroundStyle(Color.warning)
                     .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
             }
         }
+        .animation(.easeOut(duration: 0.22), value: store.phase)
         .zIndex(100)
     }
 
@@ -223,6 +280,7 @@ struct MonitorPopover: View {
                 .appFont(.metadataEmphasis)
                 .foregroundStyle(store.phase.isHealthy ? Color.signal : Color.warning)
         }
+        .animation(.easeOut(duration: 0.22), value: store.phase)
         .help(copy.statusHelp)
     }
 
@@ -282,66 +340,22 @@ struct MonitorPopover: View {
     }
 
     private var settingsMenu: some View {
-        Menu {
-            Button(action: store.showDashboardLayoutSettings) {
-                Label(copy.customizeDashboardLayout, systemImage: "rectangle.3.group")
-            }
-            if let onOpenSettings {
-                Button(action: onOpenSettings) {
-                    Label(copy.settingsCommand, systemImage: "gearshape")
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-            Divider()
-            if let appUpdater {
-                CheckForAppUpdatesButton(updater: appUpdater, copy: copy)
-            }
-            Button(action: store.showAbout) {
-                Label(copy.aboutApp, systemImage: "info.circle")
-            }
-            Divider()
-            Button(role: .destructive) {
-                NSApplication.shared.terminate(nil)
-            } label: {
-                Label(copy.quitApp, systemImage: "power")
-            }
-            .keyboardShortcut("q", modifiers: .command)
-        } label: {
-            Image(systemName: "gearshape")
-                .appFont(.bodyEmphasis)
-                .frame(width: 24, height: 24)
-        }
-        .menuStyle(.borderlessButton)
-        .foregroundStyle(Color.muted)
-        .help(copy.settingsLabel)
-        .accessibilityLabel(copy.settingsLabel)
+        SettingsMenuButton(
+            store: store,
+            appUpdater: appUpdater,
+            onOpenSettings: onOpenSettings,
+            copy: copy
+        )
     }
 
     private var lookbackMenu: some View {
-        Menu {
-            Picker(copy.lookback, selection: Binding(
-                get: { store.settings.lookbackDays },
-                set: store.setLookbackDays
-            )) {
-                ForEach(MonitorSettings.allowedLookbackDays, id: \.self) { days in
-                    Text(lookbackLabel(days)).tag(days)
-                }
-            }
-            .pickerStyle(.inline)
-        } label: {
-            HStack(spacing: 4) {
-                Text(lookbackLabel(store.settings.lookbackDays))
-                Image(systemName: "chevron.down")
-                    .appFont(.chartControlChevron)
-            }
-            .appFont(.metadataEmphasis)
-            .foregroundStyle(Color.muted)
-        }
-        .menuStyle(.borderlessButton)
-        .fixedSize()
-        .help(copy.lookback)
-        .accessibilityLabel(copy.lookback)
-        .accessibilityValue(lookbackLabel(store.settings.lookbackDays))
+        LookbackMenuButton(
+            selectedDays: store.settings.lookbackDays,
+            label: lookbackLabel(store.settings.lookbackDays),
+            copy: copy,
+            labelForDays: lookbackLabel,
+            onSelect: store.setLookbackDays
+        )
     }
 
     private var dailySection: some View {
@@ -465,12 +479,118 @@ private struct EmptyRow: View {
     }
 }
 
+private struct SettingsMenuButton: View {
+    @ObservedObject var store: MonitorStore
+    let appUpdater: AppUpdater?
+    let onOpenSettings: (() -> Void)?
+    let copy: L10n
+    @State private var isHovering = false
+
+    var body: some View {
+        Menu {
+            Button(action: store.showDashboardLayoutSettings) {
+                Label(copy.customizeDashboardLayout, systemImage: "rectangle.3.group")
+            }
+            if let onOpenSettings {
+                Button(action: onOpenSettings) {
+                    Label(copy.settingsCommand, systemImage: "gearshape")
+                }
+                .keyboardShortcut(",", modifiers: .command)
+            }
+            Divider()
+            if let appUpdater {
+                CheckForAppUpdatesButton(updater: appUpdater, copy: copy)
+            }
+            Button(action: store.showAbout) {
+                Label(copy.aboutApp, systemImage: "info.circle")
+            }
+            Divider()
+            Button(role: .destructive) {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                Label(copy.quitApp, systemImage: "power")
+            }
+            .keyboardShortcut("q", modifiers: .command)
+        } label: {
+            Image(systemName: "gearshape")
+                .appFont(.bodyEmphasis)
+                .foregroundStyle(isHovering ? Color.bone : Color.muted)
+                .frame(width: 26, height: 26)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isHovering ? AppWindowTheme.accent.opacity(0.11) : .clear)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovering = hovering
+            }
+        }
+        .help(copy.settingsLabel)
+        .accessibilityLabel(copy.settingsLabel)
+    }
+}
+
+private struct LookbackMenuButton: View {
+    let selectedDays: Int
+    let label: String
+    let copy: L10n
+    let labelForDays: (Int) -> String
+    let onSelect: (Int) -> Void
+    @State private var isHovering = false
+
+    var body: some View {
+        Menu {
+            Picker(copy.lookback, selection: Binding(
+                get: { selectedDays },
+                set: onSelect
+            )) {
+                ForEach(MonitorSettings.allowedLookbackDays, id: \.self) { days in
+                    Text(labelForDays(days)).tag(days)
+                }
+            }
+            .pickerStyle(.inline)
+        } label: {
+            HStack(spacing: 4) {
+                Text(label)
+                Image(systemName: "chevron.down")
+                    .appFont(.chartControlChevron)
+            }
+            .appFont(.metadataEmphasis)
+            .foregroundStyle(isHovering ? Color.bone : Color.muted)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isHovering ? AppWindowTheme.accent.opacity(0.11) : .clear)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovering = hovering
+            }
+        }
+        .help(copy.lookback)
+        .accessibilityLabel(copy.lookback)
+        .accessibilityValue(label)
+    }
+}
+
 private struct ChartViewMenu: View {
     @Binding var metric: ChartMetric
     @Binding var grouping: ChartGrouping
     @Binding var showAllModels: Bool
     let hasOtherModels: Bool
     let language: AppLanguage
+    @State private var isHovering = false
 
     private var copy: L10n { L10n(language: language) }
 
@@ -494,7 +614,11 @@ private struct ChartViewMenu: View {
                 }
                 .pickerStyle(.menu)
                 if grouping == .model {
-                    Button { showAllModels.toggle() } label: {
+                    Button {
+                        withAnimation(ChartMotion.panelResize) {
+                            showAllModels.toggle()
+                        }
+                    } label: {
                         Label(
                             showAllModels ? copy.collapseOtherModels : copy.expandOtherModels,
                             systemImage: showAllModels ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
@@ -517,11 +641,27 @@ private struct ChartViewMenu: View {
             .foregroundStyle(Color.bone)
             .padding(.horizontal, 10)
             .appControlHeight()
-            .background(AppSurfacePanelBackground())
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.line, lineWidth: 1))
+            .background(
+                ZStack {
+                    AppSurfacePanelBackground()
+                    if isHovering {
+                        AppWindowTheme.primary.opacity(0.05)
+                    }
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(isHovering ? AppWindowTheme.primary.opacity(0.24) : Color.line, lineWidth: 1)
+            )
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.14)) {
+                isHovering = hovering
+            }
+        }
         .help(copy.chartView)
         .accessibilityLabel(copy.chartView)
     }
@@ -553,6 +693,20 @@ private extension ChartGrouping {
     }
 }
 
+@MainActor
+private final class SelectionStore: ObservableObject {
+    let selection = UsageChartSelection()
+}
+
+private struct ChartAnimationKey: Equatable {
+    let generatedAt: Date
+    let metric: ChartMetric
+    let grouping: ChartGrouping
+    let showAllModels: Bool
+    let dateCount: Int
+    let pointCount: Int
+}
+
 private struct UsageByDayChart: View {
     let snapshot: UsageSnapshot
     let data: UsageChartData
@@ -565,9 +719,21 @@ private struct UsageByDayChart: View {
     let pricingDetails: (String) -> PricingCatalogMatch?
     @Environment(\.interfaceTextSize) private var interfaceTextSize
     // Only the overlay and the detail panel observe pointer and pin changes.
-    @State private var selection = UsageChartSelection()
+    @StateObject private var selectionStore = SelectionStore()
 
+    private var selection: UsageChartSelection { selectionStore.selection }
     private var copy: L10n { L10n(language: language) }
+    private var accentColor: Color { metric == .tokens ? Color.signal : Color.warning }
+    private var chartAnimationKey: ChartAnimationKey {
+        ChartAnimationKey(
+            generatedAt: snapshot.generatedAt,
+            metric: metric,
+            grouping: grouping,
+            showAllModels: showAllModels,
+            dateCount: data.dates.count,
+            pointCount: data.points.count
+        )
+    }
 
     private var reportingCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
@@ -627,10 +793,14 @@ private struct UsageByDayChart: View {
                         if #available(macOS 14.0, *), let plotFrame = proxy.plotFrame {
                             let plot = geometry[plotFrame]
                             UsageChartInteractionOverlay(
+                                hoverChannel: selection.hoverChannel,
+                                pinChannel: selection.pinChannel,
                                 selection: selection,
                                 data: data,
                                 proxy: proxy,
-                                plotHeight: plot.height
+                                plotWidth: plot.width,
+                                plotHeight: plot.height,
+                                accentColor: accentColor
                             )
                             .frame(width: plot.width, height: plot.height)
                             .position(x: plot.midX, y: plot.midY)
@@ -641,12 +811,13 @@ private struct UsageByDayChart: View {
                 .padding(10)
                 .background(AppSurfacePanelBackground())
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .animation(.easeInOut(duration: 0.65), value: snapshot.generatedAt)
+                .animation(ChartMotion.chartUpdate, value: chartAnimationKey)
             } else {
                 EmptyChart(text: copy.waitingRefresh)
             }
             legend(colors: colors)
             UsageChartDetailPanel(
+                pinChannel: selection.pinChannel,
                 selection: selection,
                 snapshot: snapshot,
                 data: data,
@@ -659,11 +830,12 @@ private struct UsageByDayChart: View {
                 pricingDetails: pricingDetails
             )
         }
-        .onChange(of: metric) { _ in selection.clear() }
-        .onChange(of: grouping) { _ in selection.clear() }
-        .onChange(of: data.dates) { _ in
-            // Preserve a pinned day on refresh unless it fell out of the range.
-            if let date = selection.date, data[date] == nil { selection.clear() }
+        .onChange(of: data.dates) { dates in
+            // Preserve a pinned day across refreshes and chart mode toggles
+            // unless it fell out of the range.
+            withAnimation(ChartMotion.panelResize) {
+                selection.reconcile(validDates: Set(dates))
+            }
         }
     }
 
@@ -734,7 +906,11 @@ private struct UsageByDayChart: View {
                     .help(name)
                     .accessibilityLabel(name)
                 if name == UsageChartData.otherSeries, !showAllModels, data.hasOtherModels {
-                    Button { showAllModels = true } label: { label }
+                    Button {
+                        withAnimation(ChartMotion.panelResize) {
+                            showAllModels = true
+                        }
+                    } label: { label }
                         .buttonStyle(.plain)
                         .help(copy.expandOtherModels)
                 } else {
@@ -742,81 +918,187 @@ private struct UsageByDayChart: View {
                 }
             }
         }
-    }
-}
-
-@MainActor
-private final class UsageChartSelection: ObservableObject {
-    private enum State: Equatable {
-        case idle
-        case hovered(Date)
-        case pinned(Date)
-    }
-
-    @Published private var state: State = .idle
-
-    var date: Date? {
-        switch state {
-        case .idle: return nil
-        case let .hovered(date), let .pinned(date): return date
-        }
-    }
-
-    var isPinned: Bool {
-        if case .pinned = state { return true }
-        return false
-    }
-
-    func hover(_ date: Date?) {
-        guard !isPinned else { return }
-        set(date.map(State.hovered) ?? .idle)
-    }
-
-    func togglePin(at date: Date) {
-        // Apply the final layout immediately. An animated layout transaction
-        // would compete with the AppKit window resizing to its measured height.
-        set(isPinned ? .hovered(date) : .pinned(date))
-    }
-
-    func clear() { set(.idle) }
-
-    private func set(_ next: State) {
-        if state != next { state = next }
+        .animation(ChartMotion.panelResize, value: data.seriesNames)
     }
 }
 
 private struct UsageChartInteractionOverlay: View {
-    @ObservedObject var selection: UsageChartSelection
+    @ObservedObject var hoverChannel: UsageChartSelection.HoverChannel
+    @ObservedObject var pinChannel: UsageChartSelection.PinChannel
+    let selection: UsageChartSelection
     let data: UsageChartData
     let proxy: ChartProxy
+    let plotWidth: CGFloat
     let plotHeight: CGFloat
+    let accentColor: Color
+
+    @State private var hoverX: CGFloat?
+    @State private var isHoverVisible = false
+    @State private var pinnedX: CGFloat?
+    @State private var isPinVisible = false
+
+    private var isPinned: Bool { pinChannel.date != nil }
+
+    private var bandWidth: CGFloat {
+        let count = data.dates.count
+        guard count > 0, plotWidth > 0 else { return 16 }
+        if count >= 2,
+           let firstX = proxy.position(forX: data.dates[0]),
+           let secondX = proxy.position(forX: data.dates[1]) {
+            return min(28, max(10, abs(secondX - firstX)))
+        }
+        return min(28, max(10, plotWidth / CGFloat(count)))
+    }
 
     var body: some View {
-        Rectangle()
-            .fill(.clear)
-            .contentShape(Rectangle())
-            .overlay {
-                if let date = selection.date, data[date] != nil, let x = proxy.position(forX: date) {
-                    Path { path in
-                        path.move(to: CGPoint(x: x, y: 0))
-                        path.addLine(to: CGPoint(x: x, y: plotHeight))
-                    }
-                    .stroke(Color.bone.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                    .allowsHitTesting(false)
+        ZStack(alignment: .topLeading) {
+            Color.clear
+                .contentShape(Rectangle())
+            hoverIndicator
+            pinnedIndicator
+        }
+        .frame(width: plotWidth, height: plotHeight, alignment: .topLeading)
+        .onAppear {
+            syncPin(with: pinChannel.date, animated: false)
+            syncHover(with: hoverChannel.date, animated: false)
+        }
+        .onChange(of: hoverChannel.date) { date in
+            syncHover(with: date, animated: true)
+        }
+        .onChange(of: pinChannel.date) { date in
+            syncPin(with: date, animated: true)
+            syncHover(with: hoverChannel.date, animated: true)
+        }
+        .onChange(of: plotWidth) { _ in
+            syncPin(with: pinChannel.date, animated: false)
+            syncHover(with: hoverChannel.date, animated: false)
+        }
+        .onChange(of: data.dates) { _ in
+            syncPin(with: pinChannel.date, animated: false)
+            syncHover(with: hoverChannel.date, animated: false)
+        }
+        .onContinuousHover { phase in
+            switch phase {
+            case let .active(location): selection.hover(nearestDate(atX: location.x))
+            case .ended: selection.hover(nil)
+            }
+        }
+        .onTapGesture(coordinateSpace: .local) { location in
+            // Resolve the click itself instead of relying on a hover update
+            // having already arrived for the clicked day.
+            if let date = nearestDate(atX: location.x) {
+                withAnimation(ChartMotion.panelResize) {
+                    selection.tap(date)
                 }
             }
-            .onContinuousHover { phase in
-                guard !selection.isPinned else { return }
-                switch phase {
-                case let .active(location): selection.hover(nearestDate(atX: location.x))
-                case .ended: selection.hover(nil)
+        }
+    }
+
+    private var hoverIndicator: some View {
+        let x = hoverX ?? 0
+        return ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(Color.bone.opacity(isPinned ? 0.045 : 0.075))
+                .frame(width: bandWidth, height: plotHeight)
+                .offset(x: x - bandWidth / 2)
+            Path { path in
+                path.move(to: CGPoint(x: 0.5, y: 0))
+                path.addLine(to: CGPoint(x: 0.5, y: plotHeight))
+            }
+            .stroke(
+                Color.bone.opacity(isPinned ? 0.42 : 0.72),
+                style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+            )
+            .frame(width: 1, height: plotHeight)
+            .offset(x: x - 0.5)
+            if !isPinned {
+                Circle()
+                    .fill(accentColor)
+                    .frame(width: 5, height: 5)
+                    .offset(x: x - 2.5, y: -1)
+            }
+        }
+        .opacity(isHoverVisible && hoverX != nil ? 1 : 0)
+        .allowsHitTesting(false)
+    }
+
+    private var pinnedIndicator: some View {
+        let x = pinnedX ?? 0
+        return ZStack(alignment: .topLeading) {
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                .fill(accentColor.opacity(0.11))
+                .frame(width: bandWidth, height: plotHeight)
+                .offset(x: x - bandWidth / 2)
+            Rectangle()
+                .fill(accentColor.opacity(0.82))
+                .frame(width: 1.5, height: plotHeight)
+                .offset(x: x - 0.75)
+            Circle()
+                .fill(accentColor)
+                .overlay(Circle().stroke(Color.panel, lineWidth: 1))
+                .frame(width: 6, height: 6)
+                .offset(x: x - 3, y: -1)
+        }
+        .opacity(isPinVisible && pinnedX != nil ? 1 : 0)
+        .allowsHitTesting(false)
+    }
+
+    private func syncHover(with date: Date?, animated: Bool) {
+        guard let date, date != pinChannel.date, data[date] != nil, let x = proxy.position(forX: date) else {
+            if isHoverVisible {
+                if animated {
+                    withAnimation(ChartMotion.hoverFade) { isHoverVisible = false }
+                } else {
+                    isHoverVisible = false
                 }
             }
-            .onTapGesture(coordinateSpace: .local) { location in
-                // Resolve the click itself instead of relying on a hover update
-                // having already arrived for the clicked day.
-                if let date = nearestDate(atX: location.x) { selection.togglePin(at: date) }
+            return
+        }
+        if !isHoverVisible || hoverX == nil || !animated {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                hoverX = x
             }
+            if animated {
+                withAnimation(ChartMotion.hoverFade) { isHoverVisible = true }
+            } else {
+                isHoverVisible = true
+            }
+        } else {
+            withAnimation(ChartMotion.hoverGlide) {
+                hoverX = x
+            }
+        }
+    }
+
+    private func syncPin(with date: Date?, animated: Bool) {
+        guard let date, data[date] != nil, let x = proxy.position(forX: date) else {
+            if isPinVisible {
+                if animated {
+                    withAnimation(ChartMotion.hoverFade) { isPinVisible = false }
+                } else {
+                    isPinVisible = false
+                }
+            }
+            return
+        }
+        if !isPinVisible || pinnedX == nil || !animated {
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                pinnedX = x
+            }
+            if animated {
+                withAnimation(ChartMotion.hoverFade) { isPinVisible = true }
+            } else {
+                isPinVisible = true
+            }
+        } else {
+            withAnimation(ChartMotion.pinGlide) {
+                pinnedX = x
+            }
+        }
     }
 
     private func nearestDate(atX x: CGFloat) -> Date? {
@@ -826,7 +1108,8 @@ private struct UsageChartInteractionOverlay: View {
 }
 
 private struct UsageChartDetailPanel: View {
-    @ObservedObject var selection: UsageChartSelection
+    @ObservedObject var pinChannel: UsageChartSelection.PinChannel
+    let selection: UsageChartSelection
     let snapshot: UsageSnapshot
     let data: UsageChartData
     let metric: ChartMetric
@@ -836,40 +1119,113 @@ private struct UsageChartDetailPanel: View {
     let language: AppLanguage
     let pricingProviderDisplayNames: [String: String]
     let pricingDetails: (String) -> PricingCatalogMatch?
+    @Environment(\.interfaceTextSize) private var interfaceTextSize
+    @State private var pinnedHeight: CGFloat?
+
+    private var collapsedHeight: CGFloat { CGFloat(interfaceTextSize.detailPreviewHeight) }
+    private var panelHeight: CGFloat {
+        if let date = pinChannel.date, data[date] != nil {
+            return pinnedHeight ?? collapsedHeight
+        }
+        return collapsedHeight
+    }
 
     var body: some View {
-        Group {
-            if let date = selection.date, let day = data[date] {
-                if selection.isPinned {
-                    UsageChartDetail(
-                        day: day,
-                        timeZone: data.timeZone,
-                        dailyModels: snapshot.dailyModels.filter { $0.period == day.period },
-                        unattributedUsage: snapshot.unattributedUsage.filter { $0.period == day.period },
-                        metric: metric,
-                        grouping: grouping,
-                        colors: colors,
-                        modelSeriesByName: data.modelSeriesByName,
-                        language: language,
-                        pricingProviderDisplayNames: pricingProviderDisplayNames,
-                        pricingDetails: pricingDetails,
-                        onUnpin: { selection.clear() }
-                    )
-                    .padding(1)
-                } else {
-                    CompactDetailPreview(
-                        date: date,
-                        value: metric == .tokens ? NumberFormat.compact(day.tokens) : Currency.format(day.cost),
-                        metric: metric,
-                        language: language,
-                        timeZone: data.timeZone
-                    )
+        Color.clear
+            .frame(maxWidth: .infinity)
+            .frame(height: panelHeight)
+            .overlay(alignment: .top) {
+                ZStack(alignment: .top) {
+                    if let date = pinChannel.date, let day = data[date] {
+                        UsageChartDetail(
+                            day: day,
+                            timeZone: data.timeZone,
+                            metric: metric,
+                            grouping: grouping,
+                            colors: colors,
+                            modelSeriesByName: data.modelSeriesByName,
+                            language: language,
+                            pricingProviderDisplayNames: pricingProviderDisplayNames,
+                            pricingDetails: pricingDetails,
+                            onUnpin: {
+                                withAnimation(ChartMotion.panelResize) {
+                                    selection.unpin()
+                                }
+                            }
+                        )
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background {
+                            GeometryReader { geometry in
+                                Color.clear.preference(
+                                    key: DetailPanelNaturalHeightKey.self,
+                                    value: ceil(geometry.size.height)
+                                )
+                            }
+                        }
+                        .transition(.opacity)
+                    } else if data.points.isEmpty {
+                        Text(L10n(language: language).waitingRefresh)
+                            .appFont(.metadata)
+                            .foregroundStyle(Color.muted)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: collapsedHeight, alignment: .center)
+                            .transition(.opacity)
+                    } else {
+                        UsageChartUnpinnedPreview(
+                            hoverChannel: selection.hoverChannel,
+                            snapshot: snapshot,
+                            data: data,
+                            metric: metric,
+                            periodLabel: periodLabel,
+                            language: language,
+                            height: collapsedHeight
+                        )
+                        .transition(.opacity)
+                    }
                 }
-            } else if data.points.isEmpty {
-                Text(L10n(language: language).waitingRefresh)
-                    .appFont(.metadata)
-                    .foregroundStyle(Color.muted)
-                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
+                .frame(maxWidth: .infinity, alignment: .top)
+            }
+            .background(AppSurfacePanelBackground())
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.line, lineWidth: 1))
+            .onPreferenceChange(DetailPanelNaturalHeightKey.self) { height in
+                guard pinChannel.date != nil, height > 0, height.isFinite else { return }
+                let target = ceil(height)
+                if pinnedHeight != target {
+                    withAnimation(ChartMotion.panelResize) {
+                        pinnedHeight = target
+                    }
+                }
+            }
+            .onChange(of: pinChannel.date) { date in
+                if date == nil {
+                    pinnedHeight = nil
+                }
+            }
+    }
+}
+
+private struct UsageChartUnpinnedPreview: View {
+    @ObservedObject var hoverChannel: UsageChartSelection.HoverChannel
+    let snapshot: UsageSnapshot
+    let data: UsageChartData
+    let metric: ChartMetric
+    let periodLabel: String
+    let language: AppLanguage
+    let height: CGFloat
+
+    var body: some View {
+        ZStack {
+            if let date = hoverChannel.date, let day = data[date] {
+                CompactDetailPreview(
+                    date: date,
+                    value: metric == .tokens ? NumberFormat.compact(day.tokens) : Currency.format(day.cost),
+                    metric: metric,
+                    language: language,
+                    timeZone: data.timeZone
+                )
+                .transition(.opacity)
             } else {
                 PeriodDetailPreview(
                     period: periodLabel,
@@ -877,13 +1233,12 @@ private struct UsageChartDetailPanel: View {
                     cost: snapshot.estimatedCost,
                     language: language
                 )
+                .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity)
-        .fixedSize(horizontal: false, vertical: true)
-        .background(AppSurfacePanelBackground())
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.line, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .frame(height: height)
+        .animation(ChartMotion.previewSwap, value: hoverChannel.date != nil)
     }
 }
 
@@ -950,8 +1305,6 @@ private struct PeriodDetailPreview: View {
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity)
         .frame(height: CGFloat(interfaceTextSize.detailPreviewHeight))
-        .background(AppSurfacePanelBackground())
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
 
@@ -973,10 +1326,13 @@ private struct CompactDetailPreview: View {
             Text(ChartDate.display(date, timeZone: timeZone))
                 .appFont(.metadataEmphasis)
                 .foregroundStyle(Color.bone)
+                .contentTransition(.numericText())
+                .animation(.easeOut(duration: 0.15), value: date)
             Spacer()
             Text(value)
                 .appFont(.metadataEmphasis)
                 .foregroundStyle(metric == .tokens ? Color.signal : Color.warning)
+                .numericValueTransition(value: value, duration: 0.15)
             Text(copy.clickToPinShort)
                 .appFont(.metadata)
                 .foregroundStyle(Color.muted)
@@ -985,16 +1341,12 @@ private struct CompactDetailPreview: View {
         .padding(.horizontal, 10)
         .frame(maxWidth: .infinity)
         .frame(height: CGFloat(interfaceTextSize.detailPreviewHeight))
-        .background(AppSurfacePanelBackground())
-        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
     }
 }
 
 private struct UsageChartDetail: View {
     let day: UsageChartData.Day
     let timeZone: TimeZone
-    let dailyModels: [DailyModelUsage]
-    let unattributedUsage: [DailyUnattributedUsage]
     let metric: ChartMetric
     let grouping: ChartGrouping
     let colors: [String: Color]
@@ -1006,19 +1358,9 @@ private struct UsageChartDetail: View {
 
     private var copy: L10n { L10n(language: language) }
 
-    private var modelTotalTokens: Int64 {
-        let attributed = dailyModels.reduce(TokenTotals.zero) { $0 + $1.tokens }
-        return unattributedUsage.reduce(attributed) { $0 + $1.tokens }.totalTokens
-    }
-
-    private var modelTotalCost: Double {
-        dailyModels.reduce(0) { $0 + ($1.hasKnownPricing ? $1.estimatedCost : 0) }
-            + unattributedUsage.reduce(0) { $0 + $1.estimatedCost }
-    }
-
     var body: some View {
-        let tokens = grouping == .model ? modelTotalTokens : day.tokens
-        let cost = grouping == .model ? modelTotalCost : day.cost
+        let tokens = grouping == .model ? day.modelTotalTokens : day.tokens
+        let cost = grouping == .model ? day.modelTotalCost : day.cost
         let formattedTokens = NumberFormat.compact(tokens)
         let formattedCost = Currency.format(cost)
         let value = metric == .tokens ? formattedTokens : formattedCost
@@ -1042,15 +1384,15 @@ private struct UsageChartDetail: View {
                 Text(value)
                     .appFont(.bodyAlert)
                     .foregroundStyle(metric == .tokens ? Color.signal : Color.warning)
-                    .numericValueTransition(value: value)
+                    .numericValueTransition(value: value, duration: 0.22)
             }
             let totals = "\(grouping.localizedTitle(copy)) · \(formattedTokens) \(copy.tokensShort) · \(formattedCost)"
             Text(totals)
                 .appFont(.metadata)
                 .foregroundStyle(Color.muted)
-                .numericValueTransition(value: totals)
+                .numericValueTransition(value: totals, duration: 0.22)
             if grouping == .model {
-                ForEach(dailyModels.sorted { metric.value(for: $0) > metric.value(for: $1) }) { model in
+                ForEach(day.dailyModels.sorted { metric.value(for: $0) > metric.value(for: $1) }) { model in
                     ModelDetailRow(
                         model: model,
                         color: colors[modelSeriesByName[model.name] ?? model.name] ?? Color.warning,
@@ -1060,7 +1402,7 @@ private struct UsageChartDetail: View {
                         pricingDetails: pricingDetails(model.name)
                     )
                 }
-                ForEach(unattributedUsage.sorted {
+                ForEach(day.unattributedUsage.sorted {
                     let lhs = metric == .tokens ? Double($0.tokens.totalTokens) : $0.estimatedCost
                     let rhs = metric == .tokens ? Double($1.tokens.totalTokens) : $1.estimatedCost
                     return lhs == rhs ? $0.agent < $1.agent : lhs > rhs
@@ -1084,9 +1426,7 @@ private struct UsageChartDetail: View {
             }
         }
         .padding(11)
-        .background(AppSurfacePanelBackground())
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.line, lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .animation(.easeOut(duration: 0.20), value: day.period)
     }
 
 }
@@ -1446,14 +1786,19 @@ private struct PricingRateCell: View {
         }
     }
 
-    private var rateText: String {
-        guard let rate, rate.isFinite else { return "—" }
+    @MainActor
+    private static let rateFormatter: NumberFormatter = {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
         formatter.minimumFractionDigits = 0
         formatter.maximumFractionDigits = 4
+        return formatter
+    }()
+
+    private var rateText: String {
+        guard let rate, rate.isFinite else { return "—" }
         let perMillion = rate * 1_000_000
-        let formatted = formatter.string(from: NSNumber(value: perMillion)) ?? "0"
+        let formatted = Self.rateFormatter.string(from: NSNumber(value: perMillion)) ?? "0"
         return "$\(formatted)"
     }
 }
@@ -1471,41 +1816,97 @@ private struct EmptyChart: View {
     }
 }
 
+@MainActor
 private enum ChartDate {
+    private static var formatters: [String: DateFormatter] = [:]
+
     static func display(_ date: Date, timeZone: TimeZone) -> String {
-        let displayFormatter = DateFormatter()
-        displayFormatter.calendar = Calendar(identifier: .gregorian)
-        displayFormatter.locale = .current
-        displayFormatter.timeZone = timeZone
-        displayFormatter.dateFormat = "EEE, MMM d"
-        return displayFormatter.string(from: date)
+        let locale = Locale.current
+        let key = "\(timeZone.identifier)::\(locale.identifier)"
+        let formatter = formatters[key] ?? {
+            let created = DateFormatter()
+            created.calendar = Calendar(identifier: .gregorian)
+            created.locale = locale
+            created.timeZone = timeZone
+            created.dateFormat = "EEE, MMM d"
+            formatters[key] = created
+            return created
+        }()
+        return formatter.string(from: date)
     }
 }
 
 private struct PrimaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .appFont(.button)
-            .foregroundStyle(Color.ink)
-            .padding(.horizontal, 12)
-            .appControlHeight()
-            .background(Color.signal.opacity(configuration.isPressed ? 0.72 : 1))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .scaleEffect(configuration.isPressed ? 0.98 : 1)
-            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+        BodyView(configuration: configuration)
+    }
+
+    private struct BodyView: View {
+        let configuration: Configuration
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var isHovering = false
+
+        var body: some View {
+            let opacity: Double = !isEnabled ? 0.55 : (configuration.isPressed ? 0.72 : (isHovering ? 0.90 : 1))
+            configuration.label
+                .appFont(.button)
+                .foregroundStyle(Color.ink)
+                .padding(.horizontal, 12)
+                .appControlHeight()
+                .background(Color.signal.opacity(opacity))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .scaleEffect(configuration.isPressed ? 0.98 : 1)
+                .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.14), value: isHovering)
+                .animation(.easeOut(duration: 0.16), value: isEnabled)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isHovering = hovering
+                    }
+                }
+        }
     }
 }
 
 private struct SecondaryButtonStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .appFont(.button)
-            .foregroundStyle(Color.bone)
-            .padding(.horizontal, 11)
-            .appControlHeight()
-            .background(AppSurfacePanelBackground(opacity: configuration.isPressed ? 0.65 : 1))
-            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(Color.line, lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        BodyView(configuration: configuration)
+    }
+
+    private struct BodyView: View {
+        let configuration: Configuration
+        @Environment(\.isEnabled) private var isEnabled
+        @State private var isHovering = false
+
+        var body: some View {
+            configuration.label
+                .appFont(.button)
+                .foregroundStyle(Color.bone)
+                .padding(.horizontal, 11)
+                .appControlHeight()
+                .background(
+                    ZStack {
+                        AppSurfacePanelBackground(opacity: configuration.isPressed ? 0.65 : 1)
+                        if isHovering && isEnabled {
+                            AppWindowTheme.primary.opacity(0.05)
+                        }
+                    }
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(isHovering && isEnabled ? AppWindowTheme.primary.opacity(0.24) : Color.line, lineWidth: 1)
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .opacity(isEnabled ? 1 : 0.55)
+                .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+                .animation(.easeOut(duration: 0.14), value: isHovering)
+                .animation(.easeOut(duration: 0.16), value: isEnabled)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isHovering = hovering
+                    }
+                }
+        }
     }
 }
 

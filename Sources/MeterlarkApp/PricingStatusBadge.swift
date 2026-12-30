@@ -11,6 +11,7 @@ struct PricingStatusBadge: View {
     let language: AppLanguage
 
     @State private var isPresented = false
+    @State private var isHovering = false
 
     private var copy: L10n { L10n(language: language) }
 
@@ -33,13 +34,19 @@ struct PricingStatusBadge: View {
                     .appFont(.icon)
                     .foregroundStyle(presentation.kind.tint)
                     .frame(width: 22, height: 22)
-                    .background(presentation.kind.tint.opacity(0.12), in: Circle())
+                    .background(presentation.kind.tint.opacity(isHovering ? 0.20 : 0.12), in: Circle())
                     .overlay(
                         Circle()
-                            .stroke(presentation.kind.tint.opacity(0.42), lineWidth: 0.7)
+                            .stroke(presentation.kind.tint.opacity(isHovering ? 0.62 : 0.42), lineWidth: 0.7)
                     )
+                    .scaleEffect(isHovering ? 1.05 : 1)
             }
             .buttonStyle(.plain)
+            .onHover { hovering in
+                withAnimation(.easeOut(duration: 0.14)) {
+                    isHovering = hovering
+                }
+            }
             .help(copy.pricingStatusTitle(presentation.kind))
             .accessibilityLabel(copy.pricingStatusTitle(presentation.kind))
             .accessibilityValue(copy.pricingStatusModelCount(presentation.models.count))

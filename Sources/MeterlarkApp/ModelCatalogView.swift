@@ -160,6 +160,8 @@ struct ModelCatalogView: View {
                         Text(copy.modelCatalogModels(filteredEntries.count, entries.count))
                             .appFont(.metadata)
                             .foregroundStyle(AppWindowTheme.secondary)
+                            .contentTransition(.numericText())
+                            .animation(.easeOut(duration: 0.20), value: filteredEntries.count)
                         Spacer(minLength: 0)
                     }
                     .padding(.horizontal, 14)
@@ -187,14 +189,17 @@ struct ModelCatalogView: View {
                 .background(AppSurfacePanelBackground())
                 .navigationSplitViewColumnWidth(min: 240, ideal: 280, max: 330)
             } detail: {
-                if let selectedEntry {
-                    ModelCatalogDetailView(entry: selectedEntry, language: language)
-                } else {
-                    Text(copy.modelCatalogSelect)
-                        .appFont(.bodyEmphasis)
-                        .foregroundStyle(AppWindowTheme.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                Group {
+                    if let selectedEntry {
+                        ModelCatalogDetailView(entry: selectedEntry, language: language)
+                    } else {
+                        Text(copy.modelCatalogSelect)
+                            .appFont(.bodyEmphasis)
+                            .foregroundStyle(AppWindowTheme.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
                 }
+                .animation(.easeOut(duration: 0.16), value: selectedEntry?.id)
             }
             .searchable(text: $state.query, placement: .sidebar, prompt: copy.modelCatalogSearchPrompt)
             .frame(maxWidth: .infinity, maxHeight: .infinity)

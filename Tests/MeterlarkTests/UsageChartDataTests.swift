@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import MeterlarkApp
@@ -99,6 +100,94 @@ final class UsageChartDataTests: XCTestCase {
         let empty = cache.data(for: .empty, metric: .tokens, grouping: .model)
         XCTAssertNil(empty.nearestDate(to: date))
         XCTAssertNil(empty.dateDomain)
+    }
+
+    func testDayPreIndexesDailyModelsAndUnattributedUsageIncludingUnpricedModels() throws {
+        let period = "2026-03-08"
+        let snapshot = makeSnapshot(models: [
+            model(period: period, name: "priced", tokens: 5, cost: 3),
+            model(period: period, name: "unpriced", tokens: 9, cost: 1, knownPricing: false)
+        ], unattributed: [
+            DailyUnattributedUsage(period: period, agent: "codex", tokens: TokenTotals(inputTokens: 2), estimatedCost: 4)
+        ])
+        let cache = UsageChartData.Cache()
+        let cost = cache.data(for: snapshot, metric: .cost, grouping: .model)
+        let date = try XCTUnwrap(cost.dates.first)
+        let day = try XCTUnwrap(cost[date])
+
+        XCTAssertEqual(day.dailyModels.count, 2)
+        XCTAssertEqual(day.unattributedUsage.count, 1)
+        XCTAssertEqual(day.modelTotalTokens, 16)
+        XCTAssertEqual(day.modelTotalCost, 7)
+    }
+
+    @MainActor
+    func testUsageChartSelectionChannelsAndPinSwitching() {
+        let selection = UsageChartSelection()
+        let day1 = Date(timeIntervalSince1970: 1_773_000_000)
+        let day2 = day1.addingTimeInterval(86_400)
+        let day3 = day2.addingTimeInterval(86_400)
+
+        var pinEvents = 0
+        let cancellable = selection.pinChannel.objectWillChange.sink {
+            pinEvents += 1
+        }
+        defer { cancellable.cancel() }
+
+        selection.hover(day1)
+        XCTAssertEqual(selection.hoveredDate, day1)
+        XCTAssertNil(selection.pinnedDate)
+        XCTAssertEqual(selection.activeDate, day1)
+        XCTAssertEqual(pinEvents, 0)
+
+        selection.hover(nil)
+        XCTAssertNil(selection.hoveredDate)
+        XCTAssertNil(selection.activeDate)
+        XCTAssertEqual(pinEvents, 0)
+
+        selection.tap(day1)
+        XCTAssertTrue(selection.isPinned)
+        XCTAssertEqual(selection.pinnedDate, day1)
+        XCTAssertEqual(selection.hoveredDate, day1)
+        XCTAssertEqual(selection.activeDate, day1)
+        XCTAssertEqual(pinEvents, 1)
+
+        // Hovering another day while pinned updates only the hover channel.
+        selection.hover(day2)
+        XCTAssertEqual(selection.hoveredDate, day2)
+        XCTAssertEqual(selection.pinnedDate, day1)
+        XCTAssertEqual(selection.activeDate, day1)
+        XCTAssertEqual(pinEvents, 1)
+
+        // Tapping a different day switches the pin directly without unpinning.
+        selection.tap(day2)
+        XCTAssertTrue(selection.isPinned)
+        XCTAssertEqual(selection.pinnedDate, day2)
+        XCTAssertEqual(selection.hoveredDate, day2)
+        XCTAssertEqual(pinEvents, 2)
+
+        // Tapping the same pinned day unpins and leaves hover on that day.
+        selection.tap(day2)
+        XCTAssertFalse(selection.isPinned)
+        XCTAssertNil(selection.pinnedDate)
+        XCTAssertEqual(selection.hoveredDate, day2)
+        XCTAssertEqual(selection.activeDate, day2)
+
+        selection.tap(day1)
+        selection.unpin()
+        XCTAssertNil(selection.pinnedDate)
+        XCTAssertNil(selection.hoveredDate)
+        XCTAssertNil(selection.activeDate)
+
+        selection.tap(day1)
+        selection.hover(day2)
+        selection.reconcile(validDates: [day1, day3])
+        XCTAssertEqual(selection.pinnedDate, day1)
+        XCTAssertNil(selection.hoveredDate)
+
+        selection.reconcile(validDates: [day3])
+        XCTAssertNil(selection.pinnedDate)
+        XCTAssertNil(selection.hoveredDate)
     }
 
     private func model(

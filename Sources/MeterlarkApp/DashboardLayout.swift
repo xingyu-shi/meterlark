@@ -432,8 +432,8 @@ extension PluginDashboardBlockModel {
     /// as the metric-grid fallback.
     var layoutTitle: String {
         switch self {
-        case let .metricGrid(id, _):
-            return id
+        case let .metricGrid(id, grid):
+            return grid.layoutTitle ?? id
         case let .progressList(_, list):
             return list.layoutTitle
         }

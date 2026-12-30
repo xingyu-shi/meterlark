@@ -258,10 +258,15 @@ struct NotificationFeedPopoverView: View {
                     ForEach(filteredEvents, id: \.scopedID) { event in
                         NotificationEventRow(
                             event: event,
-                            title: copy.notificationFeedEventTitle(event.type, fallback: event.title),
+                            title: copy.notificationFeedEventTitle(
+                                event.type,
+                                fallback: event.resolvedTitle(for: store.settings.language)
+                            ),
                             sourceLabel: sourceLabel(for: event),
-                            eventTypeLabel: copy.notificationFeedEventType(event.type),
-                            displayBody: event.catalogChangeSummary.map(copy.notificationFeedCatalogSummary) ?? event.body,
+                            eventTypeLabel: event.resolvedCategory(for: store.settings.language)
+                                ?? copy.notificationFeedEventType(event.type, severity: event.severity),
+                            displayBody: event.catalogChangeSummary.map(copy.notificationFeedCatalogSummary)
+                                ?? event.resolvedBody(for: store.settings.language),
                             timestamp: relativeTime(for: event.createdAt),
                             markReadLabel: copy.notificationFeedMarkRead,
                             dismissLabel: copy.notificationFeedDismiss,
@@ -336,7 +341,7 @@ struct NotificationFeedPopoverView: View {
         case .internalSource, .hostModule:
             return copy.notificationFeedSourceInternal
         case .plugin:
-            return copy.notificationFeedSourcePlugin
+            return store.notificationSourceDisplayName(for: event) ?? copy.notificationFeedSourcePlugin
         }
     }
 
@@ -401,7 +406,7 @@ private struct NotificationEventRow: View {
                 Text(displayBody)
                     .appFont(.metadata)
                     .foregroundStyle(AppWindowTheme.secondary)
-                    .lineLimit(2)
+                    .lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

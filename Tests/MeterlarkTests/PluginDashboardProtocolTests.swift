@@ -261,6 +261,152 @@ final class PluginDashboardProtocolTests: XCTestCase {
         XCTAssertEqual(decoded, document)
     }
 
+    func testMetricGridTitleAndNotificationsDecodeValidateAndLocalize() throws {
+        let manifest = makeManifest()
+        let document = try decodeDocument("""
+        {
+          "protocolVersion": 1,
+          "pluginID": "com.example.plugin",
+          "lifecycle": { "kind": "ready" },
+          "blocks": [{
+            "type": "metricGrid",
+            "id": "overview",
+            "title": { "text": { "fallback": "Overview", "translations": { "zh-Hans": "概览" } } },
+            "columns": 1,
+            "tiles": [{
+              "id": "count",
+              "header": { "text": "Count" },
+              "primary": { "kind": "integer", "value": 3, "display": { "text": "3" } }
+            }]
+          }],
+          "notifications": [{
+            "id": "write:batch-1",
+            "type": "example.batch-updated",
+            "severity": "success",
+            "category": { "fallback": "Updated", "translations": { "zh-Hans": "已更新" } },
+            "title": { "fallback": "Batch complete", "translations": { "zh-Hans": "批次完成" } },
+            "body": { "fallback": "2 items changed.", "translations": { "zh-Hans": "已变更 2 项。" } },
+            "createdAt": 1735600000
+          }]
+        }
+        """)
+
+        let modelEn = try document.makeModel(for: manifest, language: .english)
+        XCTAssertEqual(modelEn.blocks.first?.layoutTitle, "Overview")
+        XCTAssertEqual(modelEn.notifications.count, 1)
+
+        let modelZh = try document.makeModel(for: manifest, language: .chinese)
+        XCTAssertEqual(modelZh.blocks.first?.layoutTitle, "概览")
+
+        let event = modelEn.notifications[0].makeFeedEvent(
+            pluginID: manifest.id,
+            fallbackDate: Date(timeIntervalSince1970: 10)
+        )
+        XCTAssertEqual(event.sourceKind, .plugin)
+        XCTAssertEqual(event.sourceID, manifest.id)
+        XCTAssertEqual(event.type, NotificationEventType("example.batch-updated"))
+        XCTAssertEqual(event.severity, .success)
+        XCTAssertEqual(event.createdAt, Date(timeIntervalSince1970: 1_735_600_000))
+        XCTAssertEqual(event.resolvedTitle(for: .english), "Batch complete")
+        XCTAssertEqual(event.resolvedTitle(for: .chinese), "批次完成")
+        XCTAssertEqual(event.resolvedBody(for: .chinese), "已变更 2 项。")
+        XCTAssertEqual(event.resolvedCategory(for: .chinese), "已更新")
+
+        let encoded = try JSONEncoder().encode(document)
+        let roundTripped = try JSONDecoder().decode(PluginDashboardDocument.self, from: encoded)
+        XCTAssertEqual(roundTripped, document)
+    }
+
+    func testNotificationsRejectInvalidTypeIDDuplicatesLimitAndCreatedAt() throws {
+        let manifest = makeManifest()
+
+        let invalidType = try decodeDocument("""
+        {
+          "protocolVersion": 1,
+          "pluginID": "com.example.plugin",
+          "lifecycle": { "kind": "ready" },
+          "blocks": [],
+          "notifications": [{
+            "id": "evt-1",
+            "type": "invalid",
+            "title": "Hi",
+            "body": "Body"
+          }]
+        }
+        """)
+        XCTAssertThrowsError(try invalidType.makeModel(for: manifest)) { error in
+            XCTAssertEqual(error as? PluginDashboardValidationError, .invalidNotification("notifications[0].type"))
+        }
+
+        let invalidID = try decodeDocument("""
+        {
+          "protocolVersion": 1,
+          "pluginID": "com.example.plugin",
+          "lifecycle": { "kind": "ready" },
+          "blocks": [],
+          "notifications": [{
+            "id": "bad id/with spaces",
+            "type": "example.event",
+            "title": "Hi",
+            "body": "Body"
+          }]
+        }
+        """)
+        XCTAssertThrowsError(try invalidID.makeModel(for: manifest)) { error in
+            XCTAssertEqual(error as? PluginDashboardValidationError, .invalidIdentifier("notifications[0].id"))
+        }
+
+        let duplicateIDs = try decodeDocument("""
+        {
+          "protocolVersion": 1,
+          "pluginID": "com.example.plugin",
+          "lifecycle": { "kind": "ready" },
+          "blocks": [],
+          "notifications": [
+            { "id": "dup:1", "type": "example.a", "title": "A", "body": "Body A" },
+            { "id": "dup:1", "type": "example.b", "title": "B", "body": "Body B" }
+          ]
+        }
+        """)
+        XCTAssertThrowsError(try duplicateIDs.makeModel(for: manifest)) { error in
+            XCTAssertEqual(error as? PluginDashboardValidationError, .duplicateIdentifier("notifications"))
+        }
+
+        let invalidTimestamp = try decodeDocument("""
+        {
+          "protocolVersion": 1,
+          "pluginID": "com.example.plugin",
+          "lifecycle": { "kind": "ready" },
+          "blocks": [],
+          "notifications": [{
+            "id": "ts:1",
+            "type": "example.event",
+            "title": "Hi",
+            "body": "Body",
+            "createdAt": 0
+          }]
+        }
+        """)
+        XCTAssertThrowsError(try invalidTimestamp.makeModel(for: manifest)) { error in
+            XCTAssertEqual(error as? PluginDashboardValidationError, .invalidNumericValue("notifications[0].createdAt"))
+        }
+
+        let items = (0..<(PluginDashboardLimits.maximumNotifications + 1)).map { index in
+            """
+            {"id":"evt:\(index)","type":"example.event","title":"T","body":"B"}
+            """
+        }.joined(separator: ",")
+        let tooMany = try decodeDocument("""
+        {"protocolVersion":1,"pluginID":"com.example.plugin","lifecycle":{"kind":"ready"},"blocks":[],"notifications":[\(items)]}
+        """)
+        XCTAssertThrowsError(try tooMany.makeModel(for: manifest)) { error in
+            XCTAssertEqual(
+                error as? PluginDashboardValidationError,
+                .limitExceeded("notifications", PluginDashboardLimits.maximumNotifications)
+            )
+        }
+    }
+
     private func makeManifest() -> PluginManifest {
         PluginManifest(
             manifestVersion: 1,
