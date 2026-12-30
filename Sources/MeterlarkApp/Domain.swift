@@ -668,19 +668,26 @@ extension UsageSnapshot {
                 && periodHasUnknownPricing[day.period] != true
                 && periodMissingPreviouslyPricedModel[day.period] != true
             let mergedCost = (trustedCostByPeriod[day.period] ?? 0) + (unattributedCostByPeriod[day.period] ?? 0)
-            let cost = hasCompleteBreakdown ? mergedCost : fallback
+            let cost = hasCompleteBreakdown
+                ? mergedCost
+                : (hasBreakdown ? max(mergedCost, fallback) : fallback)
             return DailyUsage(period: day.period, tokens: day.tokens, estimatedCost: cost)
         }
 
+        let agentScopeMatches = candidate.queryScope == previous.queryScope
         let agents = candidate.agents.map { agent in
-            let fallback = pricingBasisMatches ? (previousAgents[agent.name]?.estimatedCost ?? 0) : 0
+            let fallback = (pricingBasisMatches && agentScopeMatches)
+                ? (previousAgents[agent.name]?.estimatedCost ?? 0)
+                : 0
             let hasBreakdown = dailyModelsByAgent[agent.name]?.isEmpty == false
                 || unattributedByAgent[agent.name]?.isEmpty == false
             let hasCompleteBreakdown = hasBreakdown
                 && agentHasUnknownPricing[agent.name] != true
                 && agentMissingPreviouslyPricedModel[agent.name] != true
             let mergedCost = (trustedCostByAgent[agent.name] ?? 0) + (unattributedCostByAgent[agent.name] ?? 0)
-            let cost = hasCompleteBreakdown ? mergedCost : fallback
+            let cost = hasCompleteBreakdown
+                ? mergedCost
+                : (hasBreakdown ? max(mergedCost, fallback) : fallback)
             return AgentUsage(name: agent.name, tokens: agent.tokens, estimatedCost: cost)
         }
 

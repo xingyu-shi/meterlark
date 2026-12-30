@@ -220,6 +220,22 @@ final class DashboardComponentTests: XCTestCase {
         )
     }
 
+    func testBudgetAdapterUsesPlaceholderInsteadOfZeroWhenUncertainCostIsZero() {
+        let status = BudgetStatus(
+            daily: makeBudgetMetric(cost: 0, limit: 100, unknownPricingModels: ["unpriced"]),
+            monthly: makeBudgetMetric(cost: nil, limit: 0)
+        )
+        let model = DashboardAdapters.budgetList(
+            status: status,
+            alertLabel: "Alert at 80%",
+            copy: L10n(language: .english)
+        )
+        guard case let .progress(daily) = model.items[0] else {
+            return XCTFail("An uncertain budget should retain its progress row")
+        }
+        XCTAssertEqual(daily.value.text, "— / $100")
+    }
+
     func testDashboardAccessibilityTextUsesExplicitSemanticRoles() {
         let dashboardText = DashboardText("1.2K", accessibilityText: "1,200")
         XCTAssertEqual(dashboardText.spokenText, "1,200")

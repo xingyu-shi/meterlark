@@ -45,6 +45,7 @@ final class UsageChartData {
         let cost: Double
         let modelTotalTokens: Int64
         let modelTotalCost: Double
+        let hasUnknownPricing: Bool
 
         fileprivate init(
             period: String,
@@ -64,6 +65,11 @@ final class UsageChartData {
             modelTotalTokens = unattributedUsage.reduce(attributed) { $0 + $1.tokens }.totalTokens
             modelTotalCost = dailyModels.reduce(0) { $0 + ($1.hasKnownPricing ? $1.estimatedCost : 0) }
                 + unattributedUsage.reduce(0) { $0 + $1.estimatedCost }
+            hasUnknownPricing = dailyModels.contains { !$0.hasKnownPricing && $0.tokens.totalTokens > 0 }
+        }
+
+        func hasUnknownPricing(forAgent agent: String) -> Bool {
+            dailyModels.contains { $0.agent == agent && !$0.hasKnownPricing && $0.tokens.totalTokens > 0 }
         }
     }
 

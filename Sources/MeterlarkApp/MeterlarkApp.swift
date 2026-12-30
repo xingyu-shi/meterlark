@@ -33,6 +33,7 @@ struct MeterlarkApp: App {
                 format: store.menuBarFormat,
                 cost: store.snapshot.primaryEstimatedCost,
                 isAlerting: store.budgetStatus.needsAttention,
+                isCostUnknown: store.isPrimaryCostUnknown,
                 notificationUnreadCount: store.settings.notificationFeedEnabled
                     ? store.notificationUnreadCount
                     : 0

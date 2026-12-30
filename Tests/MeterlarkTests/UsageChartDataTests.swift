@@ -119,6 +119,15 @@ final class UsageChartDataTests: XCTestCase {
         XCTAssertEqual(day.unattributedUsage.count, 1)
         XCTAssertEqual(day.modelTotalTokens, 16)
         XCTAssertEqual(day.modelTotalCost, 7)
+        XCTAssertTrue(day.hasUnknownPricing)
+
+        let pricedOnly = cache.data(
+            for: makeSnapshot(models: [model(period: period, name: "priced", tokens: 5, cost: 3)]),
+            metric: .cost,
+            grouping: .model
+        )
+        let pricedDate = try XCTUnwrap(pricedOnly.dates.first)
+        XCTAssertFalse(try XCTUnwrap(pricedOnly[pricedDate]).hasUnknownPricing)
     }
 
     @MainActor
@@ -188,6 +197,34 @@ final class UsageChartDataTests: XCTestCase {
         selection.reconcile(validDates: [day3])
         XCTAssertNil(selection.pinnedDate)
         XCTAssertNil(selection.hoveredDate)
+    }
+
+    func testDayHasUnknownPricingByAgentDistinguishesPricedAndUnpricedAgents() {
+        let priced = DailyModelUsage(
+            period: "2026-03-10",
+            agent: "codex",
+            name: "gpt-6.2-sol",
+            tokens: TokenTotals(inputTokens: 1_000),
+            estimatedCost: 2.5,
+            hasKnownPricing: true
+        )
+        let unknown = DailyModelUsage(
+            period: "2026-03-10",
+            agent: "pi",
+            name: "deepseek-flash",
+            tokens: TokenTotals(inputTokens: 5_000),
+            estimatedCost: 0,
+            hasKnownPricing: false
+        )
+        let snapshot = makeSnapshot(models: [priced, unknown])
+        let data = UsageChartData.Cache().data(for: snapshot, metric: .tokens, grouping: .agent)
+        guard let date = data.dates.first, let day = data[date] else {
+            return XCTFail("Expected chart day for 2026-03-10")
+        }
+
+        XCTAssertTrue(day.hasUnknownPricing)
+        XCTAssertTrue(day.hasUnknownPricing(forAgent: "pi"))
+        XCTAssertFalse(day.hasUnknownPricing(forAgent: "codex"))
     }
 
     private func model(
