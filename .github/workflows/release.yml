@@ -20,18 +20,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Tests run without access to any signing secret.
-  test:
-    runs-on: xcode-27
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-      - name: Run tests
-        run: swift test -c release --build-system native
-
+  # Run tag verification, release tests, and signed packaging on a single
+  # runner to avoid queuing a second xcode-27 machine. The `release`
+  # environment gates execution to approved `v*` tags, and signing secrets
+  # are imported only after version validation and tests pass.
   release:
-    needs: test
     runs-on: xcode-27
     environment: release
     permissions:
@@ -59,6 +52,9 @@ jobs:
             }
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Run tests
+        run: swift test -c release --build-system native
 
       - name: Import Developer ID certificate and notary key
         env:

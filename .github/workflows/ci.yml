@@ -4,13 +4,20 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   public-content:
     runs-on: ubuntu-latest
+    outputs:
+      run_macos: ${{ steps.scope.outputs.run_macos }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,7 +34,54 @@ jobs:
           echo '551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz' | sha256sum --check
           tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
           /tmp/gitleaks git . --log-opts=--all --redact=100 --no-banner
+      - name: Determine macOS CI scope
+        id: scope
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          def write_output(run_macos: bool, reason: str) -> None:
+              val = "true" if run_macos else "false"
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+                  fh.write(f"run_macos={val}\n")
+              print(f"macOS CI (xcode-27): {val} ({reason})")
+
+          def is_docs_only(path: str) -> bool:
+              return (
+                  path.endswith(".md")
+                  or path.startswith("docs/")
+                  or path.startswith("assets/")
+              )
+
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          if event == "workflow_dispatch":
+              write_output(True, "manual workflow_dispatch")
+          elif event != "pull_request":
+              write_output(False, f"event '{event}' skips duplicate macOS run; verified on PR and release tag")
+          else:
+              has_second_parent = subprocess.run(
+                  ["git", "rev-parse", "--verify", "-q", "HEAD^2"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+                  check=False,
+              ).returncode == 0
+              if not has_second_parent:
+                  write_output(True, "checkout is not a PR merge commit; failing safe")
+              else:
+                  raw = subprocess.check_output(
+                      ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD^1", "HEAD"]
+                  )
+                  changed = [p for p in raw.decode("utf-8", errors="surrogateescape").split("\0") if p]
+                  non_docs = [p for p in changed if not is_docs_only(p)]
+                  if non_docs:
+                      write_output(True, f"{len(non_docs)} non-doc file(s) changed")
+                  else:
+                      write_output(False, f"docs-only PR ({len(changed)} file(s))")
+          PY
   test:
+    needs: public-content
+    if: needs.public-content.outputs.run_macos == 'true'
     runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
