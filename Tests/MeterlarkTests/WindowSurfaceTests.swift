@@ -43,7 +43,7 @@ final class WindowSurfaceTests: XCTestCase {
         XCTAssertEqual(window.backgroundColor.alphaComponent, 1)
     }
 
-    func testPopoverWindowSizerShrinksOversizedHostWindowKeepingTopEdge() throws {
+    func testPopoverWindowSizerFitsExpansionAndCollapseKeepingTopEdge() throws {
         _ = NSApplication.shared
         // Stay inside the visible frame: AppKit moves windows that cross the
         // menu bar, and CI runners have small screens.
@@ -52,9 +52,12 @@ final class WindowSurfaceTests: XCTestCase {
         let fittedHeight = (frame.height / 2).rounded()
         let window = NSWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        let host = NSHostingView(rootView: Color.clear
-            .frame(width: 390, height: fittedHeight)
-            .background(PopoverWindowSizer(windowHeight: Double(fittedHeight)) { _ in }))
+        func content(height: CGFloat) -> some View {
+            Color.clear
+                .frame(width: 390, height: height)
+                .background(PopoverWindowSizer(windowHeight: Double(height)) { _ in })
+        }
+        let host = NSHostingView(rootView: content(height: fittedHeight))
         // Like the MenuBarExtra host, the hosting view does not size the window.
         host.sizingOptions = []
         window.contentView = host
@@ -62,13 +65,22 @@ final class WindowSurfaceTests: XCTestCase {
         window.orderFront(nil)
         defer { window.close() }
 
-        let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline, abs(window.frame.height - fittedHeight) > 0.5 {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        func assertFits(_ height: CGFloat, line: UInt = #line) {
+            host.layoutSubtreeIfNeeded()
+            let deadline = Date().addingTimeInterval(3)
+            while Date() < deadline, abs(window.frame.height - height) > 0.5 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            XCTAssertEqual(window.frame.height, height, accuracy: 0.5, line: line)
+            XCTAssertEqual(window.frame.maxY, frame.maxY, accuracy: 0.5, line: line)
+            XCTAssertEqual(window.frame.width, frame.width, accuracy: 0.5, line: line)
         }
-        XCTAssertEqual(window.frame.height, fittedHeight, accuracy: 0.5)
-        XCTAssertEqual(window.frame.maxY, frame.maxY, accuracy: 0.5)
-        XCTAssertEqual(window.frame.width, 390, accuracy: 0.5)
+        assertFits(fittedHeight)
+        let expandedHeight = (frame.height * 0.75).rounded()
+        host.rootView = content(height: expandedHeight)
+        assertFits(expandedHeight)
+        host.rootView = content(height: fittedHeight)
+        assertFits(fittedHeight)
     }
 
     private func descendants<T: NSView>(of view: NSView, matching type: T.Type) -> [T] {
