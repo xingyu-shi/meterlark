@@ -493,12 +493,19 @@ struct L10n: Sendable {
     var notificationFeedSourceInternal: String { text("Meterlark", "Meterlark") }
     var notificationFeedSourcePlugin: String { text("Plugin", "插件") }
     func notificationFeedEventType(_ type: NotificationEventType) -> String {
+        notificationFeedEventType(type, severity: .info)
+    }
+    func notificationFeedEventType(_ type: NotificationEventType, severity: NotificationSeverity) -> String {
         if type == .modelAdded { return text("Added", "新增") }
         if type == .modelRemoved { return text("Removed", "下架") }
         if type == .modelEnabled { return text("Enabled", "启用") }
         if type == .modelDisabled { return text("Disabled", "停用") }
         if type == .pricingChanged { return text("Pricing", "价格") }
-        return text("Update", "更新")
+        switch severity {
+        case .error: return text("Error", "错误")
+        case .warning: return text("Warning", "提醒")
+        case .success, .info: return text("Update", "更新")
+        }
     }
     func notificationFeedEventTitle(_ type: NotificationEventType, fallback: String) -> String {
         if type == .modelAdded { return text("Model added", "模型已新增") }

@@ -305,6 +305,10 @@ struct AppSettingsView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .animation(
+            .easeOut(duration: 0.20),
+            value: store.settings.timeZoneIdentifier == MonitorSettings.systemTimeZoneIdentifier
+        )
     }
 
     private var budgetPage: some View {
@@ -349,6 +353,8 @@ struct AppSettingsView: View {
         }
         .formStyle(.grouped)
         .scrollContentBackground(.hidden)
+        .animation(.easeOut(duration: 0.20), value: store.settings.sourceVerificationMode)
+        .animation(.easeOut(duration: 0.20), value: store.settings.developerMode)
     }
 
     private var fingerprintIntervals: [TimeInterval] {

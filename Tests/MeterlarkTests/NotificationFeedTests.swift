@@ -206,6 +206,69 @@ final class NotificationFeedTests: XCTestCase {
         XCTAssertEqual(Set([base, differentSource, differentType, differentOccurrence]).count, 4)
     }
 
+    func testDismissedTombstonePreventsResurfacingAcrossReloads() {
+        let url = temporaryURL("NotificationFeed.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let event = makeEvent(id: "stable-1", sourceID: "com.example.plugin", type: NotificationEventType("example.alert"))
+
+        var feed = NotificationFeedStore(fileURL: url)
+        feed.append([event])
+        feed.dismiss(event.scopedID)
+        XCTAssertTrue(feed.visibleEvents.isEmpty)
+
+        var reloaded = NotificationFeedStore(fileURL: url)
+        XCTAssertTrue(reloaded.visibleEvents.isEmpty)
+        reloaded.append([event])
+        XCTAssertTrue(reloaded.visibleEvents.isEmpty)
+
+        let second = makeEvent(id: "stable-2", sourceID: "com.example.plugin", type: NotificationEventType("example.alert"))
+        reloaded.append([second])
+        XCTAssertEqual(reloaded.visibleEvents, [second])
+        reloaded.dismissAll()
+        XCTAssertTrue(reloaded.visibleEvents.isEmpty)
+
+        var afterDismissAll = NotificationFeedStore(fileURL: url)
+        afterDismissAll.append([second])
+        XCTAssertTrue(afterDismissAll.visibleEvents.isEmpty)
+    }
+
+    @MainActor
+    func testLocalizedFieldsPersistAndResolveAndCoordinatorFiresOnChange() throws {
+        let url = temporaryURL("NotificationFeed.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let event = NotificationFeedEvent(
+            id: "loc-1",
+            sourceID: "com.example.plugin",
+            sourceKind: .plugin,
+            type: NotificationEventType("example.updated"),
+            severity: .success,
+            title: "Synced",
+            body: "Updated 1 item",
+            localizedTitle: PluginLocalizedText(fallback: "Synced", translations: ["zh-Hans": "已同步"]),
+            localizedBody: PluginLocalizedText(fallback: "Updated 1 item", translations: ["zh-Hans": "已更新 1 项"]),
+            localizedCategory: PluginLocalizedText(fallback: "Sync", translations: ["zh-Hans": "同步"]),
+            createdAt: Date(timeIntervalSince1970: 500),
+            isRead: false,
+            isDismissed: false
+        )
+
+        var observedCounts = [Int]()
+        let coordinator = NotificationFeedCoordinator(store: NotificationFeedStore(fileURL: url))
+        coordinator.onChange = { observedCounts.append($0.count) }
+        coordinator.publish([event])
+        coordinator.markAllRead()
+        coordinator.dismiss(event.scopedID)
+
+        XCTAssertEqual(observedCounts, [1, 1, 0])
+
+        let reloaded = NotificationFeedStore(fileURL: url)
+        let persisted = try XCTUnwrap(reloaded.events.first)
+        XCTAssertEqual(persisted.resolvedTitle(for: .english), "Synced")
+        XCTAssertEqual(persisted.resolvedTitle(for: .chinese), "已同步")
+        XCTAssertEqual(persisted.resolvedBody(for: .chinese), "已更新 1 项")
+        XCTAssertEqual(persisted.resolvedCategory(for: .chinese), "同步")
+    }
+
     private func makeEvent(
         id: String,
         sourceKind: NotificationSourceKind = .plugin,

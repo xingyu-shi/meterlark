@@ -142,7 +142,7 @@ struct ProgressList: View {
                 }
             }
             .frame(height: 3)
-            .animation(.easeInOut(duration: 0.65), value: item.progress)
+            .animation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: 0.35), value: item.progress)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(item.accessibilityText)
@@ -236,6 +236,6 @@ private enum DashboardComponentColor {
 private extension View {
     func dashboardNumericValueTransition<Value: Equatable>(value: Value) -> some View {
         contentTransition(.numericText())
-            .animation(.easeInOut(duration: 0.55), value: value)
+            .animation(.easeOut(duration: 0.32), value: value)
     }
 }

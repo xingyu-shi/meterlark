@@ -114,7 +114,7 @@ private extension PluginDashboardBlockModel {
         case let .metricGrid(id, grid):
             return .metricGrid(
                 id: id,
-                model: MetricGridModel(columns: columns, tiles: grid.tiles) ?? grid
+                model: MetricGridModel(columns: columns, tiles: grid.tiles, layoutTitle: grid.layoutTitle) ?? grid
             )
         case .progressList:
             return self

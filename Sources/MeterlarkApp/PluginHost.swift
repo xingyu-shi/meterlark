@@ -46,12 +46,15 @@ final class DashboardPluginHost {
     private var language: AppLanguage
     private(set) var snapshots: [DashboardPluginRuntimeSnapshot]
     var onChange: ChangeHandler?
+    var notificationSink: (any NotificationFeedSink)?
 
     init(
         providers: [any DashboardPluginProvider],
-        language: AppLanguage = .system
+        language: AppLanguage = .system,
+        notificationSink: (any NotificationFeedSink)? = nil
     ) {
         self.language = language
+        self.notificationSink = notificationSink
         let result = Self.makeRegistrations(providers)
         self.registrations = result.registrations
         self.snapshots = Self.makeSnapshots(result.registrations)
@@ -137,10 +140,13 @@ final class DashboardPluginHost {
         let generation = providerGeneration
         let language = self.language
         refreshTasks[pluginID] = Task { @MainActor [weak self] in
-            let state = await runtime.refresh(now: now, language: language)
+            let result = await runtime.refreshWithNotifications(now: now, language: language)
             guard let self, self.providerGeneration == generation else { return }
             self.refreshTasks[pluginID] = nil
-            self.replace(state: state, manifest: registration.manifest)
+            self.replace(state: result.state, manifest: registration.manifest)
+            if !result.notifications.isEmpty {
+                self.notificationSink?.publish(result.notifications)
+            }
         }
     }
 

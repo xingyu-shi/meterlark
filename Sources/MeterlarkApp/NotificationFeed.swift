@@ -111,6 +111,9 @@ struct NotificationFeedEvent: Codable, Equatable, Identifiable, Sendable {
     let severity: NotificationSeverity
     let title: String
     let body: String
+    let localizedTitle: PluginLocalizedText?
+    let localizedBody: PluginLocalizedText?
+    let localizedCategory: PluginLocalizedText?
     let catalogChangeSummary: NotificationCatalogChangeSummary?
     let createdAt: Date
     var isRead: Bool
@@ -124,6 +127,9 @@ struct NotificationFeedEvent: Codable, Equatable, Identifiable, Sendable {
         severity: NotificationSeverity = .info,
         title: String,
         body: String,
+        localizedTitle: PluginLocalizedText? = nil,
+        localizedBody: PluginLocalizedText? = nil,
+        localizedCategory: PluginLocalizedText? = nil,
         catalogChangeSummary: NotificationCatalogChangeSummary? = nil,
         createdAt: Date,
         isRead: Bool,
@@ -136,10 +142,25 @@ struct NotificationFeedEvent: Codable, Equatable, Identifiable, Sendable {
         self.severity = severity
         self.title = title
         self.body = body
+        self.localizedTitle = localizedTitle
+        self.localizedBody = localizedBody
+        self.localizedCategory = localizedCategory
         self.catalogChangeSummary = catalogChangeSummary
         self.createdAt = createdAt
         self.isRead = isRead
         self.isDismissed = isDismissed
+    }
+
+    func resolvedTitle(for language: AppLanguage) -> String {
+        localizedTitle?.resolve(for: language) ?? title
+    }
+
+    func resolvedBody(for language: AppLanguage) -> String {
+        localizedBody?.resolve(for: language) ?? body
+    }
+
+    func resolvedCategory(for language: AppLanguage) -> String? {
+        localizedCategory?.resolve(for: language)
     }
 
     /// Source/kind initializer retained for source compatibility with the
@@ -204,6 +225,9 @@ struct NotificationFeedEvent: Codable, Equatable, Identifiable, Sendable {
         case severity
         case title
         case body
+        case localizedTitle
+        case localizedBody
+        case localizedCategory
         case catalogChangeSummary
         case createdAt
         case isRead
@@ -227,6 +251,9 @@ struct NotificationFeedEvent: Codable, Equatable, Identifiable, Sendable {
         severity = try container.decodeIfPresent(NotificationSeverity.self, forKey: .severity) ?? .info
         title = try container.decode(String.self, forKey: .title)
         body = try container.decode(String.self, forKey: .body)
+        localizedTitle = try container.decodeIfPresent(PluginLocalizedText.self, forKey: .localizedTitle)
+        localizedBody = try container.decodeIfPresent(PluginLocalizedText.self, forKey: .localizedBody)
+        localizedCategory = try container.decodeIfPresent(PluginLocalizedText.self, forKey: .localizedCategory)
         catalogChangeSummary = try container.decodeIfPresent(
             NotificationCatalogChangeSummary.self,
             forKey: .catalogChangeSummary
@@ -245,6 +272,9 @@ struct NotificationFeedEvent: Codable, Equatable, Identifiable, Sendable {
         try container.encode(severity, forKey: .severity)
         try container.encode(title, forKey: .title)
         try container.encode(body, forKey: .body)
+        try container.encodeIfPresent(localizedTitle, forKey: .localizedTitle)
+        try container.encodeIfPresent(localizedBody, forKey: .localizedBody)
+        try container.encodeIfPresent(localizedCategory, forKey: .localizedCategory)
         try container.encodeIfPresent(catalogChangeSummary, forKey: .catalogChangeSummary)
         try container.encode(createdAt, forKey: .createdAt)
         try container.encode(isRead, forKey: .isRead)
@@ -266,12 +296,14 @@ struct NotificationCatalogChangeSummary: Codable, Equatable, Sendable {
 
 struct NotificationFeedStore {
     static let maximumEvents = 200
+    static let maximumDismissedTombstones = 500
     static let maximumEventIDUTF8Length = 256
     static let maximumSourceIDUTF8Length = 256
     static let maximumEventTypeUTF8Length = 128
     static let maximumSourceUTF8Length = maximumSourceIDUTF8Length
     static let maximumTitleUTF8Length = 256
     static let maximumBodyUTF8Length = 4_096
+    static let maximumCategoryUTF8Length = 64
 
     enum LoadState: Equatable, Sendable {
         case ready
@@ -330,20 +362,27 @@ struct NotificationFeedStore {
     }
 
     mutating func markAllRead(fileManager: FileManager = .default) {
-        for index in events.indices { events[index].isRead = true }
+        for index in events.indices where !events[index].isDismissed {
+            events[index].isRead = true
+        }
         try? save(fileManager: fileManager)
     }
 
     mutating func dismiss(_ identifier: String, fileManager: FileManager = .default) {
         guard let index = index(matching: identifier) else { return }
         events[index].isDismissed = true
-        events = events.filter { !$0.isDismissed }
+        events[index].isRead = true
+        events = Self.normalized(events)
         try? save(fileManager: fileManager)
     }
 
     mutating func dismissAll(fileManager: FileManager = .default) {
-        guard !events.isEmpty else { return }
-        events.removeAll(keepingCapacity: true)
+        guard !visibleEvents.isEmpty else { return }
+        for index in events.indices where !events[index].isDismissed {
+            events[index].isDismissed = true
+            events[index].isRead = true
+        }
+        events = Self.normalized(events)
         try? save(fileManager: fileManager)
     }
 
@@ -358,19 +397,31 @@ struct NotificationFeedStore {
     }
 
     private func index(matching identifier: String) -> Int? {
-        events.firstIndex { $0.scopedID == identifier || $0.id == identifier }
+        events.firstIndex { !$0.isDismissed && ($0.scopedID == identifier || $0.id == identifier) }
     }
 
     private static func normalized(_ events: [NotificationFeedEvent]) -> [NotificationFeedEvent] {
-        var seen = Set<String>()
-        return events
-            .filter { isBounded($0) && seen.insert(deduplicationKey($0)).inserted }
-            .sorted {
-                if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
-                return $0.scopedID < $1.scopedID
+        var deduped = [String: NotificationFeedEvent]()
+        for event in events where isBounded(event) {
+            let key = deduplicationKey(event)
+            if let existing = deduped[key] {
+                if !existing.isDismissed && event.isDismissed {
+                    deduped[key] = event
+                }
+            } else {
+                deduped[key] = event
             }
-            .prefix(Self.maximumEvents)
-            .map { $0 }
+        }
+        let ordered = deduped.values.sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+            return $0.scopedID < $1.scopedID
+        }
+        let visible = ordered.filter { !$0.isDismissed }.prefix(Self.maximumEvents)
+        let dismissed = ordered.filter { $0.isDismissed }.prefix(Self.maximumDismissedTombstones)
+        return (Array(visible) + Array(dismissed)).sorted {
+            if $0.createdAt != $1.createdAt { return $0.createdAt > $1.createdAt }
+            return $0.scopedID < $1.scopedID
+        }
     }
 
     private static func deduplicationKey(_ event: NotificationFeedEvent) -> String {
@@ -399,12 +450,39 @@ struct NotificationFeedStore {
     }
 
     private static func isBounded(_ event: NotificationFeedEvent) -> Bool {
-        event.id.utf8.count <= maximumEventIDUTF8Length
+        let validLocalizedTitle = event.localizedTitle.map {
+            PluginLocalizedTextValidation.invalidPath(
+                $0,
+                path: "localizedTitle",
+                maximumUTF8Length: maximumTitleUTF8Length,
+                trimWhitespace: true
+            ) == nil
+        } ?? true
+        let validLocalizedBody = event.localizedBody.map {
+            PluginLocalizedTextValidation.invalidPath(
+                $0,
+                path: "localizedBody",
+                maximumUTF8Length: maximumBodyUTF8Length,
+                trimWhitespace: true
+            ) == nil
+        } ?? true
+        let validLocalizedCategory = event.localizedCategory.map {
+            PluginLocalizedTextValidation.invalidPath(
+                $0,
+                path: "localizedCategory",
+                maximumUTF8Length: maximumCategoryUTF8Length,
+                trimWhitespace: true
+            ) == nil
+        } ?? true
+        return event.id.utf8.count <= maximumEventIDUTF8Length
             && event.sourceID.utf8.count <= maximumSourceIDUTF8Length
             && event.type.rawValue.utf8.count <= maximumEventTypeUTF8Length
             && NotificationEventType.isValid(event.type.rawValue)
             && event.title.utf8.count <= maximumTitleUTF8Length
             && event.body.utf8.count <= maximumBodyUTF8Length
+            && validLocalizedTitle
+            && validLocalizedBody
+            && validLocalizedCategory
     }
 }
 
@@ -419,6 +497,7 @@ protocol NotificationFeedSink: AnyObject {
 @MainActor
 final class NotificationFeedCoordinator: NotificationFeedSink {
     private var store: NotificationFeedStore
+    var onChange: (([NotificationFeedEvent]) -> Void)?
 
     init(store: NotificationFeedStore) {
         self.store = store
@@ -429,21 +508,26 @@ final class NotificationFeedCoordinator: NotificationFeedSink {
 
     func publish(_ events: [NotificationFeedEvent]) {
         store.append(events)
+        onChange?(store.visibleEvents)
     }
 
     func markRead(_ identifier: String) {
         store.markRead(identifier)
+        onChange?(store.visibleEvents)
     }
 
     func markAllRead() {
         store.markAllRead()
+        onChange?(store.visibleEvents)
     }
 
     func dismiss(_ identifier: String) {
         store.dismiss(identifier)
+        onChange?(store.visibleEvents)
     }
 
     func dismissAll() {
         store.dismissAll()
+        onChange?(store.visibleEvents)
     }
 }

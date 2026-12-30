@@ -216,6 +216,71 @@ final class PluginHostTests: XCTestCase {
         await waitUntil { await replacement.callCount == 1 }
     }
 
+    func testHostPublishesPluginNotificationsWithoutRepublishingOnLanguageChange() async {
+        let document = PluginDashboardDocument(
+            protocolVersion: 1,
+            pluginID: "com.example.notify",
+            lifecycle: PluginLifecyclePayload(kind: .ready, message: nil),
+            blocks: [],
+            notifications: [
+                PluginNotificationPayload(
+                    id: "batch:1",
+                    type: "example.updated",
+                    severity: .success,
+                    title: PluginLocalizedText(fallback: "Done", translations: ["zh-Hans": "完成"]),
+                    body: PluginLocalizedText(fallback: "1 item updated.", translations: ["zh-Hans": "已更新 1 项。"]),
+                    createdAt: 1_735_600_000
+                )
+            ]
+        )
+        let sink = RecordingSink()
+        let provider = ControlledProvider(id: "com.example.notify", displayName: "Notify", document: document)
+        let host = DashboardPluginHost(providers: [provider], language: .english, notificationSink: sink)
+
+        host.refreshAll(now: Date(timeIntervalSince1970: 1_735_600_010))
+        await waitUntil { host.snapshots.first?.runtime.phase == .ready }
+        XCTAssertEqual(sink.events.count, 1)
+        XCTAssertEqual(sink.events[0].sourceID, "com.example.notify")
+        XCTAssertEqual(sink.events[0].resolvedTitle(for: .chinese), "完成")
+
+        host.setLanguage(.chinese)
+        XCTAssertEqual(sink.events.count, 1)
+    }
+
+    func testHostDropsNotificationsFromInvalidatedGeneration() async {
+        let document = PluginDashboardDocument(
+            protocolVersion: 1,
+            pluginID: "com.example.fenced",
+            lifecycle: PluginLifecyclePayload(kind: .ready, message: nil),
+            blocks: [],
+            notifications: [
+                PluginNotificationPayload(
+                    id: "stale:1",
+                    type: "example.stale",
+                    severity: .warning,
+                    title: PluginLocalizedText(fallback: "Old"),
+                    body: PluginLocalizedText(fallback: "Should be dropped")
+                )
+            ]
+        )
+        let sink = RecordingSink()
+        let provider = ControlledProvider(
+            id: "com.example.fenced",
+            displayName: "Fenced",
+            document: document,
+            waitsForRelease: true
+        )
+        let host = DashboardPluginHost(providers: [provider], notificationSink: sink)
+
+        host.refreshAll()
+        await waitUntil { await provider.callCount == 1 }
+        host.replaceProviders([])
+        await provider.release()
+        try? await Task.sleep(nanoseconds: 20_000_000)
+
+        XCTAssertTrue(sink.events.isEmpty)
+    }
+
     private func readyDocument(id: String) -> PluginDashboardDocument {
         PluginDashboardDocument(
             protocolVersion: 1,
@@ -338,6 +403,15 @@ final class PluginHostTests: XCTestCase {
 
         func fetchDashboard() async throws -> PluginDashboardDocument {
             document
+        }
+    }
+
+    @MainActor
+    private final class RecordingSink: NotificationFeedSink {
+        private(set) var events: [NotificationFeedEvent] = []
+
+        func publish(_ events: [NotificationFeedEvent]) {
+            self.events.append(contentsOf: events)
         }
     }
 }

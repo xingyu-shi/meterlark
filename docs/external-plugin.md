@@ -482,13 +482,40 @@ process for each refresh; it does not keep a plugin process alive between
 refreshes.
 
 The dashboard protocol currently supports host-owned `metricGrid` and
-`progressList` blocks. A metric grid may contain one through 16 tiles and uses
+`progressList` blocks (with an optional localized `title` on `metricGrid`). A metric grid may contain one through 16 tiles and uses
 one through four columns; the provider defines each tile's header, value, and
 detail. A progress list may contain progress, unavailable-progress, value, and
 status rows; the provider defines its header and row content. The host also
 provides the built-in `modelCatalog` Dashboard component. The source-independent
 notification feed is exposed through the host popover's top-level bell, not as
-a plugin response block or Dashboard layout component. Across either
+a Dashboard layout component; dashboard-capable plugins may contribute
+structured items via the optional top-level `notifications` array:
+
+```json
+"notifications": [
+  {
+    "id": "update:batch-42",
+    "type": "com.example.service.updated",
+    "severity": "info",
+    "category": { "fallback": "Update", "translations": { "zh-Hans": "更新" } },
+    "title": { "fallback": "Sync finished", "translations": { "zh-Hans": "同步完成" } },
+    "body": { "fallback": "2 items updated.", "translations": { "zh-Hans": "已更新 2 项。" } },
+    "createdAt": 1735600000
+  }
+]
+```
+
+Each notification requires a stable occurrence `id` (up to 128 ASCII letters,
+digits, `.`, `_`, `:`, or `-`), a namespaced `type` containing at least one
+dot (up to 128 bytes), and bounded `title` (up to 256 bytes) and `body` (up to
+4,096 bytes) strings or localized text objects. `severity` defaults to `"info"`
+(`info`, `success`, `warning`, or `error`), `category` is optional (up to 64
+bytes), and `createdAt` is an optional positive Unix timestamp in seconds. The
+host assigns source attribution from the plugin manifest, hashes the stable
+event identity within the plugin namespace, deduplicates repeated emissions,
+and retains dismissed tombstones so dismissed notifications do not resurface on
+subsequent refreshes. A document may include at most 32 notifications per
+refresh. Across either
 transport, the host currently limits a dashboard document to 16 blocks, a
 metric grid to 16 tiles, and a progress list to 64 rows. Dashboard requests
 are limited to 64 KiB and dashboard responses to 512 KiB. Catalog responses

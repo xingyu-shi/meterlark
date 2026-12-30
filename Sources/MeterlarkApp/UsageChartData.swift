@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 enum ChartMetric: String, CaseIterable, Identifiable {
@@ -38,15 +39,31 @@ final class UsageChartData {
         let period: String
         let date: Date
         let points: [UsageChartPoint]
+        let dailyModels: [DailyModelUsage]
+        let unattributedUsage: [DailyUnattributedUsage]
         let tokens: Int64
         let cost: Double
+        let modelTotalTokens: Int64
+        let modelTotalCost: Double
 
-        fileprivate init(period: String, date: Date, points: [UsageChartPoint]) {
+        fileprivate init(
+            period: String,
+            date: Date,
+            points: [UsageChartPoint],
+            dailyModels: [DailyModelUsage],
+            unattributedUsage: [DailyUnattributedUsage]
+        ) {
             self.period = period
             self.date = date
             self.points = points
+            self.dailyModels = dailyModels
+            self.unattributedUsage = unattributedUsage
             tokens = points.reduce(TokenTotals.zero) { $0 + $1.tokens }.totalTokens
             cost = points.reduce(0) { $0 + $1.cost }
+            let attributed = dailyModels.reduce(TokenTotals.zero) { $0 + $1.tokens }
+            modelTotalTokens = unattributedUsage.reduce(attributed) { $0 + $1.tokens }.totalTokens
+            modelTotalCost = dailyModels.reduce(0) { $0 + ($1.hasKnownPricing ? $1.estimatedCost : 0) }
+                + unattributedUsage.reduce(0) { $0 + $1.estimatedCost }
         }
     }
 
@@ -133,10 +150,18 @@ final class UsageChartData {
         }
         self.colorRanks = colorRanks
 
+        let dailyModelsByPeriod = Dictionary(grouping: snapshot.dailyModels, by: \.period)
+        let unattributedByPeriod = Dictionary(grouping: snapshot.unattributedUsage, by: \.period)
         let pointsByPeriod = Dictionary(grouping: points, by: \.period)
         let days = pointsByPeriod.keys.sorted().compactMap { period -> Day? in
             guard let points = pointsByPeriod[period], let date = points.first?.date else { return nil }
-            return Day(period: period, date: date, points: points)
+            return Day(
+                period: period,
+                date: date,
+                points: points,
+                dailyModels: dailyModelsByPeriod[period] ?? [],
+                unattributedUsage: unattributedByPeriod[period] ?? []
+            )
         }
         let daysByDate = Dictionary(days.map { ($0.date, $0) }, uniquingKeysWith: { first, _ in first })
         self.daysByDate = daysByDate
@@ -199,5 +224,60 @@ final class UsageChartData {
             }
         }
         return grouped.values.sorted { $0.period == $1.period ? $0.series < $1.series : $0.period < $1.period }
+    }
+}
+
+/// Keeps hover and pin state on separate ObservableObject channels so moving
+/// the pointer while a day is pinned never re-evaluates the detail panel.
+@MainActor
+final class UsageChartSelection {
+    final class HoverChannel: ObservableObject {
+        @Published fileprivate(set) var date: Date?
+    }
+
+    final class PinChannel: ObservableObject {
+        @Published fileprivate(set) var date: Date?
+    }
+
+    let hoverChannel = HoverChannel()
+    let pinChannel = PinChannel()
+
+    var hoveredDate: Date? { hoverChannel.date }
+    var pinnedDate: Date? { pinChannel.date }
+    var isPinned: Bool { pinChannel.date != nil }
+    var activeDate: Date? { pinChannel.date ?? hoverChannel.date }
+
+    func hover(_ date: Date?) {
+        if hoverChannel.date != date {
+            hoverChannel.date = date
+        }
+    }
+
+    func tap(_ date: Date) {
+        if pinChannel.date == date {
+            pinChannel.date = nil
+            hoverChannel.date = date
+        } else {
+            pinChannel.date = date
+            hoverChannel.date = date
+        }
+    }
+
+    func unpin() {
+        if pinChannel.date != nil { pinChannel.date = nil }
+        if hoverChannel.date != nil { hoverChannel.date = nil }
+    }
+
+    func clear() {
+        unpin()
+    }
+
+    func reconcile(validDates: Set<Date>) {
+        if let pinned = pinChannel.date, !validDates.contains(pinned) {
+            pinChannel.date = nil
+        }
+        if let hovered = hoverChannel.date, !validDates.contains(hovered) {
+            hoverChannel.date = nil
+        }
     }
 }
