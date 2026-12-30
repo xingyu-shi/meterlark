@@ -9,6 +9,12 @@ included in Meterlark.
 
 ## Unreleased
 
+## 1.2.20 · 2026-12-30
+
+### Fixed
+
+- Make the **Usage by day** chart respond faster when hovering over dates or opening and closing daily details, especially over longer reporting ranges. The menu bar panel stays anchored while it resizes.
+
 ## 1.2.19 · 2026-12-23
 
 ### Fixed
