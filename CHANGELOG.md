@@ -9,6 +9,17 @@ included in Meterlark.
 
 ## Unreleased
 
+## 1.2.21 · 2026-12-30
+
+### Added
+
+- Allow external dashboard plugins to contribute structured, localized notification feed items via the optional top-level `notifications` array, with manifest source attribution, deduplication, and dismissed tombstones, and support an optional localized `title` on plugin `metricGrid` blocks.
+
+### Improved
+
+- Restore smooth, non-blocking animations across the **Usage by day** chart, including gliding hover and pin indicators, direct switching between pinned days, synchronized popover window and detail-panel resizing without clipping, and animated metric, grouping, and legend transitions.
+- Harmonize numeric, progress bar, menu hover, layout-customization, settings, and model-catalog transitions across the app, and hide duplicate macOS menu indicators on popover controls.
+
 ## 1.2.20 · 2026-12-30
 
 ### Fixed
