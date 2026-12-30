@@ -38,7 +38,7 @@ struct MonitorPopover: View {
     @State private var chartMetric: ChartMetric = .tokens
     @State private var chartGrouping: ChartGrouping = .model
     @State private var showAllModels = false
-    @State private var isDatePinned = false
+    @State private var usageChartCache = UsageChartData.Cache()
     @State private var isNotificationFeedPresented = false
     @State private var measuredContentHeight: Double?
     @State private var maximumVisibleHeight: Double?
@@ -345,7 +345,13 @@ struct MonitorPopover: View {
     }
 
     private var dailySection: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        let data = usageChartCache.data(
+            for: store.snapshot,
+            metric: chartMetric,
+            grouping: chartGrouping,
+            showAllModels: showAllModels
+        )
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(copy.usageByDay)
@@ -364,19 +370,17 @@ struct MonitorPopover: View {
                         metric: $chartMetric,
                         grouping: $chartGrouping,
                         showAllModels: $showAllModels,
-                        hasOtherModels: Set(store.snapshot.models.compactMap { model in
-                            chartMetric == .cost && !model.hasKnownPricing ? nil : model.name
-                        }).count > UsageByDayChart.maxModelSeries,
+                        hasOtherModels: data.hasOtherModels,
                         language: store.settings.language
                     )
                 }
             }
             UsageByDayChart(
                 snapshot: store.snapshot,
-                metric: $chartMetric,
-                grouping: $chartGrouping,
+                data: data,
+                metric: chartMetric,
+                grouping: chartGrouping,
                 showAllModels: $showAllModels,
-                isDatePinned: $isDatePinned,
                 periodLabel: lookbackLabel(store.settings.lookbackDays),
                 language: store.settings.language,
                 pricingProviderDisplayNames: store.modelCatalogProviderDisplayNames,
@@ -523,14 +527,7 @@ private struct ChartViewMenu: View {
     }
 }
 
-private enum ChartMetric: String, CaseIterable, Identifiable {
-    case tokens
-    case cost
-
-    var id: String { rawValue }
-    var title: String { self == .tokens ? "Tokens" : "Cost" }
-    var axisTitle: String { self == .tokens ? "tokens" : "$" }
-
+private extension ChartMetric {
     func localizedTitle(_ copy: L10n) -> String {
         self == .tokens ? copy.tokens : copy.cost
     }
@@ -539,16 +536,12 @@ private enum ChartMetric: String, CaseIterable, Identifiable {
         self == .tokens ? copy.tokensShort : "$"
     }
 
-    func axisValueLabel(_ value: Double) -> String {
-        self == .tokens ? NumberFormat.compact(value) : Currency.compact(value)
+    func value(for model: DailyModelUsage) -> Double {
+        self == .tokens ? Double(model.tokens.totalTokens) : model.estimatedCost
     }
 }
 
-private enum ChartGrouping: String, CaseIterable, Identifiable {
-    case agent
-    case model
-
-    var id: String { rawValue }
+private extension ChartGrouping {
     var title: String { self == .agent ? "Agent" : "Model" }
 
     func localizedTitle(_ copy: L10n) -> String {
@@ -561,174 +554,52 @@ private enum ChartGrouping: String, CaseIterable, Identifiable {
 }
 
 private struct UsageByDayChart: View {
-    static let maxModelSeries = 6
-
     let snapshot: UsageSnapshot
-    @Binding var metric: ChartMetric
-    @Binding var grouping: ChartGrouping
+    let data: UsageChartData
+    let metric: ChartMetric
+    let grouping: ChartGrouping
     @Binding var showAllModels: Bool
-    @Binding var isDatePinned: Bool
     let periodLabel: String
     let language: AppLanguage
     let pricingProviderDisplayNames: [String: String]
     let pricingDetails: (String) -> PricingCatalogMatch?
     @Environment(\.interfaceTextSize) private var interfaceTextSize
-    @State private var selectedDate: Date?
+    // Only the overlay and the detail panel observe pointer and pin changes.
+    @State private var selection = UsageChartSelection()
 
     private var copy: L10n { L10n(language: language) }
-    private var reportingTimeZone: TimeZone { snapshot.reportingTimeZone }
 
     private var reportingCalendar: Calendar {
         var calendar = Calendar(identifier: .gregorian)
-        calendar.timeZone = reportingTimeZone
+        calendar.timeZone = data.timeZone
         return calendar
     }
 
     private var chartAxisDateFormat: Date.FormatStyle {
-        let base = Date.FormatStyle(
+        Date.FormatStyle(
             date: .omitted,
             time: .omitted,
             locale: .current,
             calendar: reportingCalendar,
-            timeZone: reportingTimeZone
-        )
-        return base.month(.abbreviated).day()
-    }
-
-    private var points: [UsageChartPoint] {
-        let names = topModelNames
-        var grouped: [String: UsageChartPoint] = [:]
-        for item in snapshot.dailyModels {
-            if metric == .cost && !item.hasKnownPricing { continue }
-            let series: String
-            switch grouping {
-            case .agent:
-                series = item.agent
-            case .model:
-                series = names.contains(item.name) ? item.name : "Other"
-            }
-            let key = "\(item.period)::\(series)"
-            var point = grouped[key] ?? UsageChartPoint(
-                period: item.period,
-                series: series,
-                tokens: .zero,
-                cost: 0,
-                timeZone: reportingTimeZone
-            )
-            point.tokens += item.tokens
-            if item.hasKnownPricing { point.cost += item.estimatedCost }
-            grouped[key] = point
-        }
-
-        for item in snapshot.unattributedUsage {
-            if metric == .cost && item.estimatedCost <= 0 { continue }
-            if metric == .tokens && item.tokens.totalTokens <= 0 { continue }
-            let series: String
-            switch grouping {
-            case .agent:
-                series = item.agent
-            case .model:
-                series = "Other"
-            }
-            let key = "\(item.period)::\(series)"
-            var point = grouped[key] ?? UsageChartPoint(
-                period: item.period,
-                series: series,
-                tokens: .zero,
-                cost: 0,
-                timeZone: reportingTimeZone
-            )
-            point.tokens += item.tokens
-            point.cost += item.estimatedCost
-            grouped[key] = point
-        }
-
-        if grouped.isEmpty {
-            return snapshot.days.map {
-                UsageChartPoint(
-                    period: $0.period,
-                    series: "All",
-                    tokens: $0.tokens,
-                    cost: $0.estimatedCost,
-                    timeZone: reportingTimeZone
-                )
-            }
-        }
-        return grouped.values.sorted { $0.period == $1.period ? $0.series < $1.series : $0.period < $1.period }
-    }
-
-    private var seriesNames: [String] {
-        Array(Set(points.map(\.series))).sorted()
-    }
-
-    private var colors: [String: Color] {
-        let palette: [Color] = [.signal, .warning, .blue, .pink, .purple, .cyan, .gray]
-        switch grouping {
-        case .agent:
-            return Dictionary(uniqueKeysWithValues: seriesNames.enumerated().map { index, name in
-                (name, palette[index % palette.count])
-            })
-        case .model:
-            var result = Dictionary(uniqueKeysWithValues: rankedModelNames.enumerated().map { index, name in
-                (name, palette[index % palette.count])
-            })
-            let hasOtherSeries = (!showAllModels && rankedModelNames.count > Self.maxModelSeries)
-                || !snapshot.unattributedUsage.isEmpty
-            if hasOtherSeries {
-                result["Other"] = palette[Self.maxModelSeries % palette.count]
-            }
-            return result
-        }
-    }
-
-    private var rankedModelNames: [String] {
-        guard grouping == .model else { return [] }
-        var totals: [String: Double] = [:]
-        for model in snapshot.models {
-            if metric == .cost && !model.hasKnownPricing { continue }
-            totals[model.name, default: 0] += metric == .tokens ? Double(model.tokens.totalTokens) : model.estimatedCost
-        }
-        return totals
-            .sorted { lhs, rhs in
-                lhs.value == rhs.value ? lhs.key < rhs.key : lhs.value > rhs.value
-            }
-            .map(\.key)
-    }
-
-    private var topModelNames: Set<String> {
-        guard grouping == .model else { return [] }
-        let visibleNames = showAllModels
-            ? rankedModelNames
-            : Array(rankedModelNames.prefix(Self.maxModelSeries))
-        return Set(visibleNames)
-    }
-
-    private var modelSeriesByName: [String: String] {
-        guard grouping == .model else { return [:] }
-        let names = topModelNames
-        return Dictionary(uniqueKeysWithValues: rankedModelNames.map { name in
-            (name, names.contains(name) ? name : "Other")
-        })
-    }
-
-    private var selectedPeriod: String? {
-        guard let selectedDate else { return nil }
-        return points.min {
-            abs(ChartDate.date(from: $0.period, timeZone: reportingTimeZone).timeIntervalSince(selectedDate)) <
-                abs(ChartDate.date(from: $1.period, timeZone: reportingTimeZone).timeIntervalSince(selectedDate))
-        }?.period
+            timeZone: data.timeZone
+        ).month(.abbreviated).day()
     }
 
     var body: some View {
+        let palette: [Color] = [.signal, .warning, .blue, .pink, .purple, .cyan, .gray]
+        let colors = data.colorRanks.mapValues { palette[$0 % palette.count] }
         VStack(alignment: .leading, spacing: 8) {
             summary
-            if points.isEmpty {
-                EmptyChart(text: copy.waitingRefresh)
-            } else {
-                Chart {
-                    chartMarks
+            if let domain = data.dateDomain {
+                Chart(data.points) { point in
+                    BarMark(
+                        x: .value("Date", point.date),
+                        y: .value(metric.localizedAxisTitle(copy), point.value(for: metric))
+                    )
+                    .foregroundStyle(by: .value(grouping.title, point.series))
+                    .cornerRadius(2)
                 }
-                .chartXScale(domain: chartDateDomain)
+                .chartXScale(domain: domain)
                 .chartXAxis {
                     AxisMarks(values: .automatic(desiredCount: 5)) { _ in
                         AxisGridLine().foregroundStyle(Color.line)
@@ -746,82 +617,53 @@ private struct UsageByDayChart: View {
                 }
                 .chartLegend(.hidden)
                 .environment(\.calendar, reportingCalendar)
-                .environment(\.timeZone, reportingTimeZone)
+                .environment(\.timeZone, data.timeZone)
                 .chartForegroundStyleScale(
-                    domain: seriesNames,
-                    range: seriesNames.map { colors[$0] ?? Color.signal }
+                    domain: data.seriesNames,
+                    range: data.seriesNames.map { colors[$0] ?? Color.signal }
                 )
                 .chartOverlay { proxy in
                     GeometryReader { geometry in
-                        Rectangle()
-                            .fill(.clear)
-                            .contentShape(Rectangle())
-                            .onContinuousHover(coordinateSpace: .local) { phase in
-                                switch phase {
-                                case let .active(location):
-                                    if !isDatePinned {
-                                        updateSelection(location, proxy: proxy, geometry: geometry)
-                                    }
-                                case .ended:
-                                    if !isDatePinned {
-                                        selectedDate = nil
-                                    }
-                                }
-                            }
-                            .onTapGesture {
-                                if selectedDate != nil {
-                                    withAnimation(.easeInOut(duration: 0.24)) {
-                                        isDatePinned.toggle()
-                                    }
-                                }
-                            }
+                        if #available(macOS 14.0, *), let plotFrame = proxy.plotFrame {
+                            let plot = geometry[plotFrame]
+                            UsageChartInteractionOverlay(
+                                selection: selection,
+                                data: data,
+                                proxy: proxy,
+                                plotHeight: plot.height
+                            )
+                            .frame(width: plot.width, height: plot.height)
+                            .position(x: plot.midX, y: plot.midY)
+                        }
                     }
                 }
-                .drawingGroup()
                 .frame(height: CGFloat(interfaceTextSize.chartHeight))
                 .padding(10)
                 .background(AppSurfacePanelBackground())
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                 .animation(.easeInOut(duration: 0.65), value: snapshot.generatedAt)
+            } else {
+                EmptyChart(text: copy.waitingRefresh)
             }
-            legend
-            detailPanel
-        }
-        .onChange(of: metric) { _ in
-            isDatePinned = false
-            selectedDate = nil
-        }
-        .onChange(of: grouping) { _ in
-            isDatePinned = false
-            selectedDate = nil
-        }
-        .onChange(of: snapshot.generatedAt) { _ in
-            // A normal refresh replaces the snapshot object but keeps the same
-            // date range. Preserve the user's pinned detail in that case. If
-            // the range changed and the selected period disappeared, clear
-            // the stale selection so it cannot silently point at another day.
-            guard let selectedDate, !points.contains(where: { $0.date == selectedDate }) else { return }
-            withAnimation(.easeInOut(duration: 0.24)) {
-                isDatePinned = false
-                self.selectedDate = nil
-            }
-        }
-    }
-
-    @ChartContentBuilder
-    private var chartMarks: some ChartContent {
-        ForEach(points) { point in
-            BarMark(
-                x: .value("Date", point.date),
-                y: .value(metric.localizedAxisTitle(copy), point.value(for: metric))
+            legend(colors: colors)
+            UsageChartDetailPanel(
+                selection: selection,
+                snapshot: snapshot,
+                data: data,
+                metric: metric,
+                grouping: grouping,
+                periodLabel: periodLabel,
+                colors: colors,
+                language: language,
+                pricingProviderDisplayNames: pricingProviderDisplayNames,
+                pricingDetails: pricingDetails
             )
-            .foregroundStyle(by: .value(grouping.title, point.series))
-            .cornerRadius(2)
         }
-        if let selectedDate {
-            RuleMark(x: .value("Selected date", selectedDate))
-                .foregroundStyle(Color.bone.opacity(0.75))
-                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+        .onChange(of: metric) { _ in selection.clear() }
+        .onChange(of: grouping) { _ in selection.clear() }
+        .onChange(of: data.dates) { _ in
+            // Preserve a pinned day on refresh unless it fell out of the range.
+            if let date = selection.date, data[date] == nil { selection.clear() }
         }
     }
 
@@ -869,7 +711,7 @@ private struct UsageByDayChart: View {
     }
 
     private var seriesCountValue: String {
-        snapshot.hasData ? "\(seriesCount)" : "—"
+        snapshot.hasData ? "\(data.seriesNames.count)" : "—"
     }
 
     private func secondaryValue(_ format: () -> String) -> String {
@@ -877,56 +719,154 @@ private struct UsageByDayChart: View {
     }
 
     private var peakValue: String {
-        guard snapshot.hasData else { return "—" }
-        let totals = Dictionary(grouping: points, by: \.period).mapValues { values in
-            values.reduce(0.0) { $0 + $1.value(for: metric) }
+        guard snapshot.hasData, let peak = data.peakDate else { return "—" }
+        return ChartDate.display(peak, timeZone: data.timeZone)
+    }
+
+    private func legend(colors: [String: Color]) -> some View {
+        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 6) {
+            ForEach(data.seriesNames, id: \.self) { name in
+                let label = Label(name, systemImage: "circle.fill")
+                    .appFont(.metadata)
+                    .foregroundStyle(colors[name] ?? Color.signal)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(name)
+                    .accessibilityLabel(name)
+                if name == UsageChartData.otherSeries, !showAllModels, data.hasOtherModels {
+                    Button { showAllModels = true } label: { label }
+                        .buttonStyle(.plain)
+                        .help(copy.expandOtherModels)
+                } else {
+                    label
+                }
+            }
         }
-        guard let peak = totals.max(by: { $0.value < $1.value }) else { return "—" }
-        return ChartDate.display(peak.key, timeZone: reportingTimeZone)
+    }
+}
+
+@MainActor
+private final class UsageChartSelection: ObservableObject {
+    private enum State: Equatable {
+        case idle
+        case hovered(Date)
+        case pinned(Date)
     }
 
-    private var seriesCount: Int {
-        seriesNames.count
+    @Published private var state: State = .idle
+
+    var date: Date? {
+        switch state {
+        case .idle: return nil
+        case let .hovered(date), let .pinned(date): return date
+        }
     }
 
-    private var detailPanel: some View {
-        Group {
-            if let selectedPeriod, isDatePinned {
-                UsageChartDetail(
-                    period: selectedPeriod,
-                    timeZone: reportingTimeZone,
-                    points: points.filter { $0.period == selectedPeriod },
-                    dailyModels: snapshot.dailyModels.filter { $0.period == selectedPeriod },
-                    unattributedUsage: snapshot.unattributedUsage.filter { $0.period == selectedPeriod },
-                    metric: metric,
-                    grouping: grouping,
-                    colors: colors,
-                    modelSeriesByName: modelSeriesByName,
-                    language: language,
-                    pricingProviderDisplayNames: pricingProviderDisplayNames,
-                    pricingDetails: pricingDetails,
-                    isPinned: true,
-                        onUnpin: {
-                            withAnimation(.easeInOut(duration: 0.24)) {
-                                isDatePinned = false
-                                selectedDate = nil
-                            }
+    var isPinned: Bool {
+        if case .pinned = state { return true }
+        return false
+    }
+
+    func hover(_ date: Date?) {
+        guard !isPinned else { return }
+        set(date.map(State.hovered) ?? .idle)
+    }
+
+    func togglePin(at date: Date) {
+        // Apply the final layout immediately. An animated layout transaction
+        // would compete with the AppKit window resizing to its measured height.
+        set(isPinned ? .hovered(date) : .pinned(date))
+    }
+
+    func clear() { set(.idle) }
+
+    private func set(_ next: State) {
+        if state != next { state = next }
+    }
+}
+
+private struct UsageChartInteractionOverlay: View {
+    @ObservedObject var selection: UsageChartSelection
+    let data: UsageChartData
+    let proxy: ChartProxy
+    let plotHeight: CGFloat
+
+    var body: some View {
+        Rectangle()
+            .fill(.clear)
+            .contentShape(Rectangle())
+            .overlay {
+                if let date = selection.date, data[date] != nil, let x = proxy.position(forX: date) {
+                    Path { path in
+                        path.move(to: CGPoint(x: x, y: 0))
+                        path.addLine(to: CGPoint(x: x, y: plotHeight))
                     }
-                )
-                .padding(1)
-            } else if let selectedPeriod {
-                let selectedPoints = points.filter { $0.period == selectedPeriod }
-                CompactDetailPreview(
-                    period: selectedPeriod,
-                    value: metric == .tokens
-                        ? NumberFormat.compact(selectedPoints.reduce(0) { $0 + $1.tokens.totalTokens })
-                        : Currency.format(selectedPoints.reduce(0) { $0 + $1.cost }),
-                    metric: metric,
-                    language: language,
-                    timeZone: reportingTimeZone
-                )
-            } else if points.isEmpty {
-                Text(copy.waitingRefresh)
+                    .stroke(Color.bone.opacity(0.75), style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    .allowsHitTesting(false)
+                }
+            }
+            .onContinuousHover { phase in
+                guard !selection.isPinned else { return }
+                switch phase {
+                case let .active(location): selection.hover(nearestDate(atX: location.x))
+                case .ended: selection.hover(nil)
+                }
+            }
+            .onTapGesture(coordinateSpace: .local) { location in
+                // Resolve the click itself instead of relying on a hover update
+                // having already arrived for the clicked day.
+                if let date = nearestDate(atX: location.x) { selection.togglePin(at: date) }
+            }
+    }
+
+    private func nearestDate(atX x: CGFloat) -> Date? {
+        guard let date = proxy.value(atX: x, as: Date.self) else { return nil }
+        return data.nearestDate(to: date)
+    }
+}
+
+private struct UsageChartDetailPanel: View {
+    @ObservedObject var selection: UsageChartSelection
+    let snapshot: UsageSnapshot
+    let data: UsageChartData
+    let metric: ChartMetric
+    let grouping: ChartGrouping
+    let periodLabel: String
+    let colors: [String: Color]
+    let language: AppLanguage
+    let pricingProviderDisplayNames: [String: String]
+    let pricingDetails: (String) -> PricingCatalogMatch?
+
+    var body: some View {
+        Group {
+            if let date = selection.date, let day = data[date] {
+                if selection.isPinned {
+                    UsageChartDetail(
+                        day: day,
+                        timeZone: data.timeZone,
+                        dailyModels: snapshot.dailyModels.filter { $0.period == day.period },
+                        unattributedUsage: snapshot.unattributedUsage.filter { $0.period == day.period },
+                        metric: metric,
+                        grouping: grouping,
+                        colors: colors,
+                        modelSeriesByName: data.modelSeriesByName,
+                        language: language,
+                        pricingProviderDisplayNames: pricingProviderDisplayNames,
+                        pricingDetails: pricingDetails,
+                        onUnpin: { selection.clear() }
+                    )
+                    .padding(1)
+                } else {
+                    CompactDetailPreview(
+                        date: date,
+                        value: metric == .tokens ? NumberFormat.compact(day.tokens) : Currency.format(day.cost),
+                        metric: metric,
+                        language: language,
+                        timeZone: data.timeZone
+                    )
+                }
+            } else if data.points.isEmpty {
+                Text(L10n(language: language).waitingRefresh)
                     .appFont(.metadata)
                     .foregroundStyle(Color.muted)
                     .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
@@ -944,70 +884,6 @@ private struct UsageByDayChart: View {
         .background(AppSurfacePanelBackground())
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(Color.line, lineWidth: 1))
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private var legend: some View {
-        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 6) {
-            ForEach(seriesNames, id: \.self) { name in
-                legendItem(name)
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func legendItem(_ name: String) -> some View {
-        if name == "Other", grouping == .model, !showAllModels, rankedModelNames.count > Self.maxModelSeries {
-            Button {
-                showAllModels = true
-            } label: {
-                legendLabel(name)
-            }
-            .buttonStyle(.plain)
-            .help(copy.expandOtherModels)
-        } else {
-            legendLabel(name)
-        }
-    }
-
-    private func legendLabel(_ name: String) -> some View {
-        Label(name, systemImage: "circle.fill")
-            .appFont(.metadata)
-            .foregroundStyle(colors[name] ?? Color.signal)
-            .lineLimit(1)
-            .truncationMode(.middle)
-            .help(name)
-            .accessibilityLabel(name)
-    }
-
-    private func updateSelection(_ location: CGPoint, proxy: ChartProxy, geometry: GeometryProxy) {
-        guard #available(macOS 14.0, *),
-              let plotFrameAnchor = proxy.plotFrame else { return }
-        let plotFrame = geometry[plotFrameAnchor]
-        let x = location.x - plotFrame.origin.x
-        guard x >= 0, x <= plotFrame.width,
-              let date: Date = proxy.value(atX: x, as: Date.self) else { return }
-        let nextDate = ChartDate.date(from: nearestPeriod(to: date), timeZone: reportingTimeZone)
-        guard selectedDate != nextDate else { return }
-        selectedDate = nextDate
-    }
-
-    private func nearestPeriod(to date: Date) -> String {
-        points.min {
-            abs($0.date.timeIntervalSince(date)) <
-                abs($1.date.timeIntervalSince(date))
-        }?.period ?? points[0].period
-    }
-
-    private var chartDateDomain: ClosedRange<Date> {
-        guard let first = points.first, let last = points.last else {
-            let now = Date()
-            return now.addingTimeInterval(-86_400)...now.addingTimeInterval(86_400)
-        }
-        let firstDate = first.date
-        let lastDate = last.date
-        let span = max(lastDate.timeIntervalSince(firstDate), 86_400)
-        let inset = max(span * 0.04, 43_200)
-        return firstDate.addingTimeInterval(-inset)...lastDate.addingTimeInterval(inset)
     }
 }
 
@@ -1080,7 +956,7 @@ private struct PeriodDetailPreview: View {
 }
 
 private struct CompactDetailPreview: View {
-    let period: String
+    let date: Date
     let value: String
     let metric: ChartMetric
     let language: AppLanguage
@@ -1094,14 +970,13 @@ private struct CompactDetailPreview: View {
             Image(systemName: "cursorarrow.rays")
                 .appFont(.metadataEmphasis)
                 .foregroundStyle(metric == .tokens ? Color.signal : Color.warning)
-            Text(ChartDate.display(period, timeZone: timeZone))
+            Text(ChartDate.display(date, timeZone: timeZone))
                 .appFont(.metadataEmphasis)
                 .foregroundStyle(Color.bone)
             Spacer()
             Text(value)
                 .appFont(.metadataEmphasis)
                 .foregroundStyle(metric == .tokens ? Color.signal : Color.warning)
-                .numericValueTransition(value: value)
             Text(copy.clickToPinShort)
                 .appFont(.metadata)
                 .foregroundStyle(Color.muted)
@@ -1115,32 +990,9 @@ private struct CompactDetailPreview: View {
     }
 }
 
-private struct UsageChartPoint: Identifiable {
-    let period: String
-    let series: String
-    let date: Date
-    var tokens: TokenTotals
-    var cost: Double
-
-    init(period: String, series: String, tokens: TokenTotals, cost: Double, timeZone: TimeZone) {
-        self.period = period
-        self.series = series
-        self.date = ChartDate.date(from: period, timeZone: timeZone)
-        self.tokens = tokens
-        self.cost = cost
-    }
-
-    var id: String { "\(period)::\(series)" }
-
-    func value(for metric: ChartMetric) -> Double {
-        metric == .tokens ? Double(tokens.totalTokens) : cost
-    }
-}
-
 private struct UsageChartDetail: View {
-    let period: String
+    let day: UsageChartData.Day
     let timeZone: TimeZone
-    let points: [UsageChartPoint]
     let dailyModels: [DailyModelUsage]
     let unattributedUsage: [DailyUnattributedUsage]
     let metric: ChartMetric
@@ -1150,35 +1002,35 @@ private struct UsageChartDetail: View {
     let language: AppLanguage
     let pricingProviderDisplayNames: [String: String]
     let pricingDetails: (String) -> PricingCatalogMatch?
-    let isPinned: Bool
     let onUnpin: () -> Void
 
     private var copy: L10n { L10n(language: language) }
 
-    private var totalTokens: Int64 { points.reduce(0) { $0 + $1.tokens.totalTokens } }
-    private var totalCost: Double { points.reduce(0) { $0 + $1.cost } }
-
     private var modelTotalTokens: Int64 {
-        dailyModels.reduce(0) { $0 + $1.tokens.totalTokens }
-            + unattributedUsage.reduce(0) { $0 + $1.tokens.totalTokens }
+        let attributed = dailyModels.reduce(TokenTotals.zero) { $0 + $1.tokens }
+        return unattributedUsage.reduce(attributed) { $0 + $1.tokens }.totalTokens
     }
+
     private var modelTotalCost: Double {
         dailyModels.reduce(0) { $0 + ($1.hasKnownPricing ? $1.estimatedCost : 0) }
             + unattributedUsage.reduce(0) { $0 + $1.estimatedCost }
     }
 
     var body: some View {
+        let tokens = grouping == .model ? modelTotalTokens : day.tokens
+        let cost = grouping == .model ? modelTotalCost : day.cost
+        let formattedTokens = NumberFormat.compact(tokens)
+        let formattedCost = Currency.format(cost)
+        let value = metric == .tokens ? formattedTokens : formattedCost
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
-                Text(ChartDate.display(period, timeZone: timeZone))
+                Text(ChartDate.display(day.date, timeZone: timeZone))
                     .appFont(.bodyAlert)
                     .foregroundStyle(Color.bone)
                 Spacer()
-                if isPinned {
-                    Label(copy.pinned, systemImage: "pin.fill")
-                        .appFont(.metadataEmphasis)
-                        .foregroundStyle(Color.signal)
-                }
+                Label(copy.pinned, systemImage: "pin.fill")
+                    .appFont(.metadataEmphasis)
+                    .foregroundStyle(Color.signal)
                 Button(action: onUnpin) {
                     Image(systemName: "xmark")
                         .appFont(.metadataEmphasis)
@@ -1186,21 +1038,19 @@ private struct UsageChartDetail: View {
                 }
                 .buttonStyle(.plain)
                 .help(copy.unpin)
-                Text(metric == .tokens
-                     ? NumberFormat.compact(grouping == .model ? modelTotalTokens : totalTokens)
-                     : Currency.format(grouping == .model ? modelTotalCost : totalCost))
+                .accessibilityLabel(copy.unpin)
+                Text(value)
                     .appFont(.bodyAlert)
                     .foregroundStyle(metric == .tokens ? Color.signal : Color.warning)
-                    .numericValueTransition(value: metric == .tokens
-                        ? NumberFormat.compact(grouping == .model ? modelTotalTokens : totalTokens)
-                        : Currency.format(grouping == .model ? modelTotalCost : totalCost))
+                    .numericValueTransition(value: value)
             }
-            Text("\(grouping.localizedTitle(copy)) · \(NumberFormat.compact(grouping == .model ? modelTotalTokens : totalTokens)) \(copy.tokensShort) · \(Currency.format(grouping == .model ? modelTotalCost : totalCost))")
+            let totals = "\(grouping.localizedTitle(copy)) · \(formattedTokens) \(copy.tokensShort) · \(formattedCost)"
+            Text(totals)
                 .appFont(.metadata)
                 .foregroundStyle(Color.muted)
-                .numericValueTransition(value: "\(modelTotalTokens)-\(modelTotalCost)-\(grouping.rawValue)")
+                .numericValueTransition(value: totals)
             if grouping == .model {
-                ForEach(Array(dailyModels.sorted { metric.value(for: $0) > metric.value(for: $1) }.enumerated()), id: \.element.id) { index, model in
+                ForEach(dailyModels.sorted { metric.value(for: $0) > metric.value(for: $1) }) { model in
                     ModelDetailRow(
                         model: model,
                         color: colors[modelSeriesByName[model.name] ?? model.name] ?? Color.warning,
@@ -1219,16 +1069,16 @@ private struct UsageChartDetail: View {
                         point: UsageChartPoint(
                             period: item.period,
                             series: copy.unattributedModelUsage(agent: item.agent),
+                            date: day.date,
                             tokens: item.tokens,
-                            cost: item.estimatedCost,
-                            timeZone: timeZone
+                            cost: item.estimatedCost
                         ),
-                        color: colors["Other"] ?? Color.muted,
+                        color: colors[UsageChartData.otherSeries] ?? Color.muted,
                         metric: metric
                     )
                 }
             } else {
-                ForEach(points.sorted { $0.value(for: metric) > $1.value(for: metric) }) { point in
+                ForEach(day.points.sorted { $0.value(for: metric) > $1.value(for: metric) }) { point in
                     UsageDetailRow(point: point, color: colors[point.series] ?? Color.signal, metric: metric)
                 }
             }
@@ -1621,29 +1471,14 @@ private struct EmptyChart: View {
     }
 }
 
-private extension ChartMetric {
-    func value(for model: DailyModelUsage) -> Double {
-        self == .tokens ? Double(model.tokens.totalTokens) : model.estimatedCost
-    }
-}
-
 private enum ChartDate {
-    static func date(from period: String, timeZone: TimeZone) -> Date {
-        let formatter = DateFormatter()
-        formatter.calendar = Calendar(identifier: .gregorian)
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.date(from: period) ?? .distantPast
-    }
-
-    static func display(_ period: String, timeZone: TimeZone) -> String {
+    static func display(_ date: Date, timeZone: TimeZone) -> String {
         let displayFormatter = DateFormatter()
         displayFormatter.calendar = Calendar(identifier: .gregorian)
         displayFormatter.locale = .current
         displayFormatter.timeZone = timeZone
         displayFormatter.dateFormat = "EEE, MMM d"
-        return displayFormatter.string(from: date(from: period, timeZone: timeZone))
+        return displayFormatter.string(from: date)
     }
 }
 

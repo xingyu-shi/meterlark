@@ -40,6 +40,7 @@ struct PopoverWindowSizer: NSViewRepresentable {
         var onScreenHeightChange: ((Double) -> Void)?
         var windowHeight: Double?
         private var lastHeight: Double?
+        private var windowFitScheduled = false
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
@@ -90,8 +91,13 @@ struct PopoverWindowSizer: NSViewRepresentable {
         /// Resizes outside the SwiftUI update pass, keeping the top edge
         /// pinned under the menu bar.
         func scheduleWindowFit() {
-            guard windowHeight != nil else { return }
-            DispatchQueue.main.async { [weak self] in self?.fitWindow() }
+            guard windowHeight != nil, !windowFitScheduled else { return }
+            windowFitScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.windowFitScheduled = false
+                self.fitWindow()
+            }
         }
 
         private func fitWindow() {
