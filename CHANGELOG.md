@@ -9,6 +9,14 @@ included in Meterlark.
 
 ## Unreleased
 
+## 1.2.22 · 2026-12-30
+
+### Fixed
+
+- Preserve known-model costs when merging usage snapshots that also include models without pricing, and show `—` or `Unknown` instead of `$0` across the header, menu bar, chart totals, period/day previews, budget numerator, and detail rows when all usage in scope has unknown pricing.
+- Omit zero-value items (`input`, `output`, `cache read`, `cache write`) in the model detail token breakdown summary and keep accessibility labels in sync.
+- Pause relative-time `TimelineView` updates while the menu bar popover is hidden, remove per-second numeric text transitions on relative-time labels, adapt their refresh cadence after 60 seconds, and avoid per-tick `DateFormatter` and `RelativeDateTimeFormatter` allocations to eliminate idle background CPU usage.
+
 ## 1.2.21 · 2026-12-30
 
 ### Added
