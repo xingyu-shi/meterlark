@@ -92,6 +92,7 @@ struct MonitorPopover: View {
     @State private var isNotificationFeedPresented = false
     @State private var measuredContentHeight: Double?
     @State private var maximumVisibleHeight: Double?
+    @State private var isHostWindowVisible = true
     @StateObject private var componentDrag = DashboardPreviewDragState()
     @StateObject private var heightDriverStore = PopoverHeightDriverStore()
 
@@ -176,7 +177,12 @@ struct MonitorPopover: View {
         .background(PopoverWindowSizer(
             // The dashboard layout preview window is resized by its owner.
             windowHeight: onHeightChange == nil ? resolvedPopoverHeight : nil,
-            heightDriver: onHeightChange == nil ? heightDriverStore.driver : nil
+            heightDriver: onHeightChange == nil ? heightDriverStore.driver : nil,
+            onVisibilityChange: { visible in
+                if isHostWindowVisible != visible {
+                    isHostWindowVisible = visible
+                }
+            }
         ) { height in
             if maximumVisibleHeight != height {
                 maximumVisibleHeight = height
@@ -221,7 +227,7 @@ struct MonitorPopover: View {
                     .truncationMode(.tail)
                     .numericValueTransition(value: store.primaryCostTitle)
                     .animation(.easeOut(duration: 0.2), value: store.budgetStatus.needsAttention)
-                    .accessibilityLabel("\(copy.apiEquivalentEstimate), \(store.primaryCostTitle)")
+                    .accessibilityLabel("\(copy.apiEquivalentEstimate), \(store.isPrimaryCostUnknown ? copy.unknown : store.primaryCostTitle)")
                 Spacer()
                 statusMark
                 if store.settings.notificationFeedEnabled {
@@ -315,12 +321,15 @@ struct MonitorPopover: View {
     private var lastUpdatedLabel: some View {
         if store.snapshot.generatedAt == .distantPast {
             Text(store.lastUpdatedText)
-                .numericValueTransition(value: store.lastUpdatedText)
-        } else {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+                .monospacedDigit()
+        } else if isHostWindowVisible {
+            TimelineView(RelativeTimeTimelineSchedule(referenceDate: store.snapshot.generatedAt)) { context in
                 Text("\(copy.updated) \(store.lastUpdatedText(relativeTo: context.date))")
-                    .numericValueTransition(value: store.lastUpdatedText(relativeTo: context.date))
+                    .monospacedDigit()
             }
+        } else {
+            Text("\(copy.updated) \(store.lastUpdatedText)")
+                .monospacedDigit()
         }
     }
 
@@ -329,13 +338,17 @@ struct MonitorPopover: View {
         if store.snapshot.pricingUpdatedAt == nil {
             Text(store.pricingStatusText)
                 .foregroundStyle(Color.muted)
-                .numericValueTransition(value: store.pricingStatusText)
-        } else {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
+                .monospacedDigit()
+        } else if let pricingUpdatedAt = store.snapshot.pricingUpdatedAt, isHostWindowVisible {
+            TimelineView(RelativeTimeTimelineSchedule(referenceDate: pricingUpdatedAt)) { context in
                 Text(store.pricingStatusText(relativeTo: context.date))
                     .foregroundStyle(store.pricingStatusIsStale(relativeTo: context.date) ? Color.warning : Color.muted)
-                    .numericValueTransition(value: store.pricingStatusText(relativeTo: context.date))
+                    .monospacedDigit()
             }
+        } else {
+            Text(store.pricingStatusText)
+                .foregroundStyle(store.pricingStatusIsStale(relativeTo: Date()) ? Color.warning : Color.muted)
+                .monospacedDigit()
         }
     }
 
@@ -856,7 +869,7 @@ private struct UsageByDayChart: View {
             if metric == .tokens {
                 ChartSummaryTile(
                     title: copy.totalCost,
-                    value: secondaryValue { Currency.format(snapshot.estimatedCost) },
+                    value: secondaryValue { isTotalCostUnknown ? "—" : Currency.format(snapshot.estimatedCost) },
                     accent: Color.warning,
                     emphasis: true
                 )
@@ -871,6 +884,13 @@ private struct UsageByDayChart: View {
         }
     }
 
+    private var isTotalCostUnknown: Bool {
+        snapshot.hasData
+            && snapshot.estimatedCost <= 0
+            && snapshot.totalTokens.totalTokens > 0
+            && !snapshot.liveUnknownPricingModels.isEmpty
+    }
+
     private var totalValue: String {
         // UsageSnapshot is the canonical total for the queried range. Do not
         // re-sum presentation points here: model grouping may filter or merge
@@ -879,7 +899,7 @@ private struct UsageByDayChart: View {
         if metric == .tokens {
             return NumberFormat.compact(snapshot.totalTokens.totalTokens)
         }
-        return Currency.format(snapshot.estimatedCost)
+        return isTotalCostUnknown ? "—" : Currency.format(snapshot.estimatedCost)
     }
 
     private var seriesCountValue: String {
@@ -1218,19 +1238,27 @@ private struct UsageChartUnpinnedPreview: View {
     var body: some View {
         ZStack {
             if let date = hoverChannel.date, let day = data[date] {
+                let isCostUnknown = day.cost <= 0 && day.tokens > 0 && day.hasUnknownPricing
                 CompactDetailPreview(
                     date: date,
-                    value: metric == .tokens ? NumberFormat.compact(day.tokens) : Currency.format(day.cost),
+                    value: metric == .tokens
+                        ? NumberFormat.compact(day.tokens)
+                        : (isCostUnknown ? L10n(language: language).unknown : Currency.format(day.cost)),
                     metric: metric,
                     language: language,
                     timeZone: data.timeZone
                 )
                 .transition(.opacity)
             } else {
+                let isTotalCostUnknown = snapshot.hasData
+                    && snapshot.estimatedCost <= 0
+                    && snapshot.totalTokens.totalTokens > 0
+                    && !snapshot.liveUnknownPricingModels.isEmpty
                 PeriodDetailPreview(
                     period: periodLabel,
                     tokens: snapshot.totalTokens.totalTokens,
                     cost: snapshot.estimatedCost,
+                    isCostUnknown: isTotalCostUnknown,
                     language: language
                 )
                 .transition(.opacity)
@@ -1272,12 +1300,14 @@ private struct PeriodDetailPreview: View {
     let period: String
     let tokens: Int64
     let cost: Double
+    let isCostUnknown: Bool
     let language: AppLanguage
     @Environment(\.interfaceTextSize) private var interfaceTextSize
 
     private var copy: L10n { L10n(language: language) }
 
     var body: some View {
+        let formattedCost = isCostUnknown ? "—" : Currency.format(cost)
         HStack(spacing: 9) {
             Image(systemName: "chart.bar.fill")
                 .appFont(.metadataEmphasis)
@@ -1296,10 +1326,10 @@ private struct PeriodDetailPreview: View {
                     .appFont(.metadataEmphasis)
                     .foregroundStyle(Color.signal)
                     .numericValueTransition(value: tokens)
-                Text(Currency.format(cost))
+                Text(formattedCost)
                     .appFont(.metadataEmphasis)
                     .foregroundStyle(Color.warning)
-                    .numericValueTransition(value: cost)
+                    .numericValueTransition(value: formattedCost)
             }
         }
         .padding(.horizontal, 10)
@@ -1361,8 +1391,9 @@ private struct UsageChartDetail: View {
     var body: some View {
         let tokens = grouping == .model ? day.modelTotalTokens : day.tokens
         let cost = grouping == .model ? day.modelTotalCost : day.cost
+        let isCostUnknown = cost <= 0 && tokens > 0 && day.hasUnknownPricing
         let formattedTokens = NumberFormat.compact(tokens)
-        let formattedCost = Currency.format(cost)
+        let formattedCost = isCostUnknown ? copy.unknown : Currency.format(cost)
         let value = metric == .tokens ? formattedTokens : formattedCost
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline) {
@@ -1416,12 +1447,22 @@ private struct UsageChartDetail: View {
                             cost: item.estimatedCost
                         ),
                         color: colors[UsageChartData.otherSeries] ?? Color.muted,
-                        metric: metric
+                        metric: metric,
+                        isCostUnknown: item.estimatedCost <= 0 && item.tokens.totalTokens > 0 && day.hasUnknownPricing,
+                        language: language
                     )
                 }
             } else {
                 ForEach(day.points.sorted { $0.value(for: metric) > $1.value(for: metric) }) { point in
-                    UsageDetailRow(point: point, color: colors[point.series] ?? Color.signal, metric: metric)
+                    UsageDetailRow(
+                        point: point,
+                        color: colors[point.series] ?? Color.signal,
+                        metric: metric,
+                        isCostUnknown: point.cost <= 0
+                            && point.tokens.totalTokens > 0
+                            && (point.series == "All" ? day.hasUnknownPricing : day.hasUnknownPricing(forAgent: point.series)),
+                        language: language
+                    )
                 }
             }
         }
@@ -1435,8 +1476,28 @@ private struct UsageDetailRow: View {
     let point: UsageChartPoint
     let color: Color
     let metric: ChartMetric
+    let isCostUnknown: Bool
+    let language: AppLanguage
+
+    init(
+        point: UsageChartPoint,
+        color: Color,
+        metric: ChartMetric,
+        isCostUnknown: Bool = false,
+        language: AppLanguage
+    ) {
+        self.point = point
+        self.color = color
+        self.metric = metric
+        self.isCostUnknown = isCostUnknown
+        self.language = language
+    }
 
     var body: some View {
+        let copy = L10n(language: language)
+        let formattedValue = metric == .tokens
+            ? NumberFormat.compact(point.tokens.totalTokens)
+            : (isCostUnknown ? copy.unknown : Currency.format(point.cost))
         HStack(spacing: 7) {
             Circle().fill(color).frame(width: 6, height: 6)
             Text(point.series)
@@ -1444,19 +1505,13 @@ private struct UsageDetailRow: View {
                 .foregroundStyle(Color.muted)
                 .lineLimit(1)
             Spacer(minLength: 4)
-            Text(metric == .tokens ? NumberFormat.compact(point.tokens.totalTokens) : Currency.format(point.cost))
+            Text(formattedValue)
                 .appFont(.metadataEmphasis)
-                .foregroundStyle(Color.bone)
-                .numericValueTransition(value: metric == .tokens
-                    ? NumberFormat.compact(point.tokens.totalTokens)
-                    : Currency.format(point.cost))
+                .foregroundStyle(metric == .cost && isCostUnknown ? Color.warning : Color.bone)
+                .numericValueTransition(value: formattedValue)
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            point.series + ", " + (metric == .tokens
-                ? NumberFormat.compact(point.tokens.totalTokens)
-                : Currency.format(point.cost))
-        )
+        .accessibilityLabel(point.series + ", " + formattedValue)
     }
 }
 
@@ -1514,34 +1569,39 @@ private struct TokenBreakdownSummary: View {
     let language: AppLanguage
 
     private var copy: L10n { L10n(language: language) }
+    private var visibleKinds: [TokenBreakdownKind] {
+        TokenBreakdownKind.allCases.filter { $0.value(in: tokens) > 0 }
+    }
 
     var body: some View {
-        HStack(spacing: 5) {
-            ForEach(Array(TokenBreakdownKind.allCases.enumerated()), id: \.element) { index, kind in
-                if index > 0 {
-                    Text("·")
-                        .foregroundStyle(Color.subtle)
+        if !visibleKinds.isEmpty {
+            HStack(spacing: 5) {
+                ForEach(Array(visibleKinds.enumerated()), id: \.element) { index, kind in
+                    if index > 0 {
+                        Text("·")
+                            .foregroundStyle(Color.subtle)
+                    }
+                    HStack(spacing: 2) {
+                        Text(kind.shortTitle(copy))
+                            .foregroundStyle(kind.color.opacity(0.86))
+                        Text(NumberFormat.compact(kind.value(in: tokens)))
+                            .foregroundStyle(Color.muted)
+                            .numericValueTransition(value: kind.value(in: tokens))
+                    }
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 }
-                HStack(spacing: 2) {
-                    Text(kind.shortTitle(copy))
-                        .foregroundStyle(kind.color.opacity(0.86))
-                    Text(NumberFormat.compact(kind.value(in: tokens)))
-                        .foregroundStyle(Color.muted)
-                        .numericValueTransition(value: kind.value(in: tokens))
-                }
-                .lineLimit(1)
-                .truncationMode(.middle)
             }
+            .appFont(.metadata)
+            .padding(.leading, ModelDetailLayout.contentIndent)
+            .lineLimit(1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(accessibilityText)
         }
-        .appFont(.metadata)
-        .padding(.leading, ModelDetailLayout.contentIndent)
-        .lineLimit(1)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(accessibilityText)
     }
 
     private var accessibilityText: String {
-        TokenBreakdownKind.allCases.map { kind in
+        visibleKinds.map { kind in
             "\(kind.title(copy)) \(NumberFormat.grouped(kind.value(in: tokens)))"
         }.joined(separator: ", ")
     }

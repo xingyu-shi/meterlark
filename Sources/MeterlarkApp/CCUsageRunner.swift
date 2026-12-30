@@ -177,22 +177,22 @@ final class CCUsageRunner: @unchecked Sendable {
         return calendar.date(byAdding: .day, value: -max(0, lookbackDays - 1), to: today) ?? today
     }
 
+    private static func isoDateString(for date: Date, calendar: Calendar) -> String {
+        let components = calendar.dateComponents([.year, .month, .day], from: date)
+        return String(format: "%04d-%02d-%02d", components.year ?? 0, components.month ?? 0, components.day ?? 0)
+    }
+
     static func queryScope(
         for lookbackDays: Int,
         now: Date,
         calendar: Calendar = .current,
         excludedAgents: [String] = []
     ) -> UsageQueryScope {
-        let formatter = DateFormatter()
-        formatter.calendar = calendar
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.timeZone = calendar.timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
         let start = startDate(for: lookbackDays, now: now, calendar: calendar)
         let end = calendar.startOfDay(for: now)
         return UsageQueryScope(
-            since: formatter.string(from: start),
-            until: formatter.string(from: end),
+            since: isoDateString(for: start, calendar: calendar),
+            until: isoDateString(for: end, calendar: calendar),
             timeZone: calendar.timeZone.identifier,
             lookbackDays: lookbackDays,
             excludedAgents: MonitorSettings.normalizedAgentList(excludedAgents)

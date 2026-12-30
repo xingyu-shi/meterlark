@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 @testable import MeterlarkApp
 
@@ -134,5 +135,36 @@ final class FormattingTests: XCTestCase {
         XCTAssertTrue(format.isValid)
         XCTAssertTrue(image.isTemplate)
         XCTAssertGreaterThan(image.size.width, 20)
+    }
+
+    func testRelativeTimeTimelineScheduleAdaptsIntervalByAgeAndMode() {
+        let reference = Date(timeIntervalSince1970: 10_000)
+        let schedule = RelativeTimeTimelineSchedule(referenceDate: reference)
+
+        var normalEntries = schedule.entries(from: reference.addingTimeInterval(58), mode: .normal)
+        XCTAssertEqual(normalEntries.next(), reference.addingTimeInterval(58))
+        XCTAssertEqual(normalEntries.next(), reference.addingTimeInterval(59))
+        XCTAssertEqual(normalEntries.next(), reference.addingTimeInterval(60))
+        XCTAssertEqual(normalEntries.next(), reference.addingTimeInterval(120))
+
+        var lowFreqEntries = schedule.entries(from: reference.addingTimeInterval(10), mode: .lowFrequency)
+        XCTAssertEqual(lowFreqEntries.next(), reference.addingTimeInterval(10))
+        XCTAssertEqual(lowFreqEntries.next(), reference.addingTimeInterval(70))
+    }
+
+    func testMenuBarFormatRendererSupportsUnknownCostPresentation() {
+        let moneyFormat = MenuBarFormat(rawValue: "[logo][money:0]")
+        let moneyImage = MenuBarFormatRenderer.image(format: moneyFormat, cost: 0, alerting: true, costUnknown: true)
+        XCTAssertTrue(moneyFormat.isValid)
+        XCTAssertTrue(moneyImage.isTemplate)
+        XCTAssertEqual(moneyImage.size.height, MenuBarFormatRenderer.height)
+        XCTAssertGreaterThan(moneyImage.size.width, 20)
+
+        let costFormat = MenuBarFormat(rawValue: "[logo]$[cost:0]")
+        let costImage = MenuBarFormatRenderer.image(format: costFormat, cost: 0, alerting: true, costUnknown: true)
+        XCTAssertTrue(costFormat.isValid)
+        XCTAssertTrue(costImage.isTemplate)
+        XCTAssertEqual(costImage.size.height, MenuBarFormatRenderer.height)
+        XCTAssertGreaterThan(costImage.size.width, 20)
     }
 }

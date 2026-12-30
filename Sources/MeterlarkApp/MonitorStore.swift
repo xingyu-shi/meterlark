@@ -599,15 +599,22 @@ final class MonitorStore: ObservableObject {
         )
     }
 
+    var isPrimaryCostUnknown: Bool {
+        snapshot.primaryEstimatedCost <= 0
+            && snapshot.primaryTokens.totalTokens > 0
+            && budgetStatus.daily.hasUnknownPricing
+    }
+
     var primaryCostTitle: String {
-        Currency.format(snapshot.primaryEstimatedCost)
+        isPrimaryCostUnknown ? "—" : Currency.format(snapshot.primaryEstimatedCost)
     }
 
     var menuBarHelpText: String {
         let copy = L10n(language: settings.language)
+        let displayCost = isPrimaryCostUnknown ? copy.unknown : primaryCostTitle
         var base = copy.text(
-            "Today's estimated API-equivalent cost: " + primaryCostTitle + ". Open for details.",
-            "今天的 API 等价费用估算：" + primaryCostTitle + "。点开查看详情。"
+            "Today's estimated API-equivalent cost: " + displayCost + ". Open for details.",
+            "今天的 API 等价费用估算：" + displayCost + "。点开查看详情。"
         )
         if budgetStatus.hasUncertainPricing {
             base += " " + copy.budgetDataIncomplete + (copy.language == .chinese ? "。" : ".")
@@ -4265,6 +4272,9 @@ final class MonitorStore: ObservableObject {
 }
 
 enum RelativeTime {
+    private static let lock = NSLock()
+    private static var formatters: [String: RelativeDateTimeFormatter] = [:]
+
     static func localizedString(for date: Date, relativeTo now: Date, language: AppLanguage) -> String {
         let copy = L10n(language: language)
         let offset = now.timeIntervalSince(date)
@@ -4272,8 +4282,18 @@ enum RelativeTime {
             return copy.justNow
         }
 
-        let formatter = RelativeDateTimeFormatter()
-        formatter.locale = language.resolved == .chinese ? Locale(identifier: "zh_CN") : Locale(identifier: "en_US")
+        let localeIdentifier = language.resolved == .chinese ? "zh_CN" : "en_US"
+        lock.lock()
+        defer { lock.unlock() }
+        let formatter: RelativeDateTimeFormatter
+        if let cached = formatters[localeIdentifier] {
+            formatter = cached
+        } else {
+            let created = RelativeDateTimeFormatter()
+            created.locale = Locale(identifier: localeIdentifier)
+            formatters[localeIdentifier] = created
+            formatter = created
+        }
         return formatter.localizedString(for: date, relativeTo: now)
     }
 }

@@ -167,8 +167,9 @@ enum DashboardAdapters {
                         : (isUncertain ? copy.budgetDataIncomplete : copy.budgetPreviewNormal)
                 )
             )
+            let formattedCost = isUncertain && cost <= 0 ? "—" : Currency.format(cost)
             let value = DashboardText(
-                "\(Currency.format(cost)) / \(Currency.format(metric.limit))"
+                "\(formattedCost) / \(Currency.format(metric.limit))"
             )
             guard let progress = ProgressItemModel(
                 id: id,

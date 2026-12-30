@@ -60,18 +60,48 @@ struct PopoverContentHeightKey: PreferenceKey {
 /// leaving empty bands above and below the dashboard. Pass `windowHeight`
 /// to resize that window directly. Pass `nil` when another owner sizes the
 /// window, such as the dashboard layout preview.
+struct RelativeTimeTimelineSchedule: TimelineSchedule {
+    let referenceDate: Date
+
+    func entries(from startDate: Date, mode: TimelineScheduleMode) -> Entries {
+        Entries(current: startDate, referenceDate: referenceDate, mode: mode)
+    }
+
+    struct Entries: Sequence, IteratorProtocol {
+        var current: Date
+        let referenceDate: Date
+        let mode: TimelineScheduleMode
+        private var emittedFirst = false
+
+        mutating func next() -> Date? {
+            if !emittedFirst {
+                emittedFirst = true
+                return current
+            }
+            let step: TimeInterval = (mode != .lowFrequency && abs(current.timeIntervalSince(referenceDate)) < 60)
+                ? 1.0
+                : 60.0
+            current = current.addingTimeInterval(step)
+            return current
+        }
+    }
+}
+
 struct PopoverWindowSizer: NSViewRepresentable {
     let windowHeight: Double?
     let heightDriver: PopoverHeightDriver?
+    let onVisibilityChange: ((Bool) -> Void)?
     let onScreenHeightChange: (Double) -> Void
 
     init(
         windowHeight: Double?,
         heightDriver: PopoverHeightDriver? = nil,
+        onVisibilityChange: ((Bool) -> Void)? = nil,
         onScreenHeightChange: @escaping (Double) -> Void
     ) {
         self.windowHeight = windowHeight
         self.heightDriver = heightDriver
+        self.onVisibilityChange = onVisibilityChange
         self.onScreenHeightChange = onScreenHeightChange
     }
 
@@ -79,6 +109,7 @@ struct PopoverWindowSizer: NSViewRepresentable {
         let view = SizerView()
         view.isHidden = true
         view.onScreenHeightChange = onScreenHeightChange
+        view.onVisibilityChange = onVisibilityChange
         view.windowHeight = windowHeight
         view.heightDriver = heightDriver
         return view
@@ -86,20 +117,24 @@ struct PopoverWindowSizer: NSViewRepresentable {
 
     func updateNSView(_ nsView: SizerView, context: Context) {
         nsView.onScreenHeightChange = onScreenHeightChange
+        nsView.onVisibilityChange = onVisibilityChange
         nsView.windowHeight = windowHeight
         nsView.heightDriver = heightDriver
         if nsView.window?.isVisible == false {
             nsView.resetWindowFitTracking()
         }
+        nsView.reportVisibility()
         nsView.reportHeight()
         nsView.scheduleWindowFit(animated: true)
     }
 
     final class SizerView: NSView {
         var onScreenHeightChange: ((Double) -> Void)?
+        var onVisibilityChange: ((Bool) -> Void)?
         var windowHeight: Double?
         var heightDriver: PopoverHeightDriver?
         private var lastHeight: Double?
+        private var lastReportedVisibility: Bool?
         private var hasFittedWindow = false
         private var lastFittedHeight: CGFloat?
         private var activeTargetHeight: CGFloat?
@@ -156,6 +191,19 @@ struct PopoverWindowSizer: NSViewRepresentable {
                 name: NSWindow.didBecomeKeyNotification,
                 object: window
             )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowVisibilityDidChange),
+                name: NSWindow.didChangeOcclusionStateNotification,
+                object: window
+            )
+            NotificationCenter.default.addObserver(
+                self,
+                selector: #selector(windowWillClose),
+                name: NSWindow.willCloseNotification,
+                object: window
+            )
+            reportVisibility()
             reportHeight()
             scheduleWindowFit(animated: false)
         }
@@ -164,7 +212,16 @@ struct PopoverWindowSizer: NSViewRepresentable {
             reportHeight()
         }
 
+        @objc private func windowVisibilityDidChange(_ notification: Notification) {
+            reportVisibility()
+        }
+
+        @objc private func windowWillClose(_ notification: Notification) {
+            reportVisibility(override: false)
+        }
+
         @objc private func windowDidBecomeKey(_ notification: Notification) {
+            reportVisibility(override: window?.isVisible)
             if hasFittedWindow, let window, let expected = lastFittedHeight {
                 if isAnimatingFrame || abs(window.contentRect(forFrameRect: window.frame).height - expected) <= 0.5 {
                     return
@@ -173,6 +230,13 @@ struct PopoverWindowSizer: NSViewRepresentable {
             stopAnimation()
             hasFittedWindow = false
             scheduleWindowFit(animated: false)
+        }
+
+        func reportVisibility(override: Bool? = nil) {
+            let visible = override ?? (window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false)
+            guard visible != lastReportedVisibility else { return }
+            lastReportedVisibility = visible
+            DispatchQueue.main.async { [weak self] in self?.onVisibilityChange?(visible) }
         }
 
         func reportHeight() {

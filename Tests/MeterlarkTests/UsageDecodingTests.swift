@@ -583,6 +583,76 @@ final class UsageDecodingTests: XCTestCase {
         XCTAssertEqual(merged.days.first?.estimatedCost ?? -1, 50, accuracy: 0.0001)
     }
 
+    func testOfflineUsageMergeKeepsKnownDayAndAgentCostAlongsideUnknownModel() {
+        let today = DateFormatter.isoDate.string(from: Date())
+        let scope = UsageQueryScope(since: today, until: today, timeZone: TimeZone.current.identifier, lookbackDays: 1)
+        let unknownTokens = TokenTotals(inputTokens: 100)
+        let pricedTokens = TokenTotals(inputTokens: 50)
+        let residualTokens = TokenTotals(inputTokens: 10)
+        let totalTokens = unknownTokens + pricedTokens + residualTokens
+
+        let unknownModel = DailyModelUsage(
+            period: today, agent: "pi", name: "unpriced-model",
+            tokens: unknownTokens, estimatedCost: 0, hasKnownPricing: false
+        )
+        let pricedModel = DailyModelUsage(
+            period: today, agent: "pi", name: "priced-model",
+            tokens: pricedTokens, estimatedCost: 58.82, hasKnownPricing: true
+        )
+        let residual = DailyUnattributedUsage(
+            period: today, agent: "pi", tokens: residualTokens, estimatedCost: 7.38
+        )
+        let candidate = UsageSnapshot(
+            schemaVersion: UsageSnapshot.currentSchemaVersion,
+            generatedAt: Date(),
+            pricingUpdatedAt: nil,
+            queryScope: scope,
+            days: [DailyUsage(period: today, tokens: totalTokens, estimatedCost: 66.20)],
+            dailyModels: [unknownModel, pricedModel],
+            unattributedUsage: [residual],
+            agents: [AgentUsage(name: "pi", tokens: totalTokens, estimatedCost: 66.20)],
+            models: [
+                ModelUsage(agent: "pi", name: "unpriced-model", tokens: unknownTokens, estimatedCost: 0, hasKnownPricing: false),
+                ModelUsage(agent: "pi", name: "priced-model", tokens: pricedTokens, estimatedCost: 58.82, hasKnownPricing: true)
+            ],
+            totalTokens: totalTokens,
+            estimatedCost: 66.20,
+            unknownPricingModels: ["unpriced-model"]
+        )
+
+        let mergedFromEmpty = UsageSnapshot.mergingUsage(candidate, preservingPricingFrom: .empty)
+        XCTAssertEqual(mergedFromEmpty.days.first?.estimatedCost ?? -1, 66.20, accuracy: 0.0001)
+        XCTAssertEqual(mergedFromEmpty.primaryEstimatedCost, 66.20, accuracy: 0.0001)
+        XCTAssertEqual(mergedFromEmpty.agents.first?.estimatedCost ?? -1, 66.20, accuracy: 0.0001)
+        XCTAssertEqual(mergedFromEmpty.estimatedCost, 66.20, accuracy: 0.0001)
+
+        // When previous had a lower trusted cost for the same day/agent, merging
+        // keeps the higher current known total instead of dropping back.
+        let lowerPrevious = UsageSnapshot(
+            schemaVersion: UsageSnapshot.currentSchemaVersion,
+            generatedAt: Date().addingTimeInterval(-60),
+            pricingUpdatedAt: Date().addingTimeInterval(-60),
+            queryScope: scope,
+            days: [DailyUsage(period: today, tokens: pricedTokens, estimatedCost: 20)],
+            dailyModels: [
+                DailyModelUsage(period: today, agent: "pi", name: "priced-model",
+                                tokens: pricedTokens, estimatedCost: 20, hasKnownPricing: true)
+            ],
+            agents: [AgentUsage(name: "pi", tokens: pricedTokens, estimatedCost: 20)],
+            models: [
+                ModelUsage(agent: "pi", name: "priced-model", tokens: pricedTokens, estimatedCost: 20, hasKnownPricing: true)
+            ],
+            totalTokens: pricedTokens,
+            estimatedCost: 20,
+            unknownPricingModels: []
+        )
+        let mergedFromLower = UsageSnapshot.mergingUsage(candidate, preservingPricingFrom: lowerPrevious)
+        XCTAssertEqual(mergedFromLower.days.first?.estimatedCost ?? -1, 66.20, accuracy: 0.0001)
+        XCTAssertEqual(mergedFromLower.primaryEstimatedCost, 66.20, accuracy: 0.0001)
+        XCTAssertEqual(mergedFromLower.agents.first?.estimatedCost ?? -1, 66.20, accuracy: 0.0001)
+        XCTAssertEqual(mergedFromLower.estimatedCost, 66.20, accuracy: 0.0001)
+    }
+
     func testByAgentResponseAggregatesAgentsAndModels() throws {
         let today = DateFormatter.isoDate.string(from: Date())
         let data = """

@@ -5,10 +5,16 @@ struct MenuBarFormatView: View {
     let format: MenuBarFormat
     let cost: Double
     var isAlerting = false
+    var isCostUnknown = false
     var notificationUnreadCount = 0
 
     var body: some View {
-        let image = MenuBarFormatRenderer.image(format: format, cost: cost, alerting: isAlerting)
+        let image = MenuBarFormatRenderer.image(
+            format: format,
+            cost: cost,
+            alerting: isAlerting,
+            costUnknown: isCostUnknown
+        )
         ZStack(alignment: .topTrailing) {
             Image(nsImage: image)
                 .renderingMode(.template)
@@ -69,12 +75,17 @@ enum MenuBarFormatRenderer {
     private static let textOpticalOffset: CGFloat = -2.0
     private static let moneyTextOpticalOffset: CGFloat = -2.0
 
-    static func image(format: MenuBarFormat, cost: Double, alerting: Bool = false) -> NSImage {
-        image(parts: format.parts, cost: cost, alerting: alerting)
+    static func image(format: MenuBarFormat, cost: Double, alerting: Bool = false, costUnknown: Bool = false) -> NSImage {
+        image(parts: format.parts, cost: cost, alerting: alerting, costUnknown: costUnknown)
     }
 
-    static func image(parts: [MenuBarFormatPart], cost: Double, alerting: Bool = false) -> NSImage {
-        let requestedElements = elements(from: parts.isEmpty ? [.logo] : parts, cost: cost, alerting: alerting)
+    static func image(parts: [MenuBarFormatPart], cost: Double, alerting: Bool = false, costUnknown: Bool = false) -> NSImage {
+        let requestedElements = elements(
+            from: parts.isEmpty ? [.logo] : parts,
+            cost: cost,
+            alerting: alerting,
+            costUnknown: costUnknown
+        )
         let intrinsicWidth = totalWidth(of: requestedElements)
         let elements = intrinsicWidth <= maximumWidth
             ? requestedElements
@@ -112,7 +123,7 @@ enum MenuBarFormatRenderer {
         }
     }
 
-    private static func elements(from parts: [MenuBarFormatPart], cost: Double, alerting: Bool) -> [Element] {
+    private static func elements(from parts: [MenuBarFormatPart], cost: Double, alerting: Bool, costUnknown: Bool) -> [Element] {
         var elements: [Element] = []
         var pendingText = ""
         var pendingNumberStyle = true
@@ -144,18 +155,34 @@ enum MenuBarFormatRenderer {
                 elements.append(.mark)
             case let .money(precision, includeCurrency):
                 flushText()
-                let number = Currency.numeric(cost, precision: precision)
-                elements.append(.moneyFrame(text: includeCurrency ? "$" + number : number, bold: alerting))
+                if costUnknown {
+                    elements.append(.moneyFrame(text: "—", bold: alerting))
+                } else {
+                    let number = Currency.numeric(cost, precision: precision)
+                    elements.append(.moneyFrame(text: includeCurrency ? "$" + number : number, bold: alerting))
+                }
             case let .compactMoney(includeCurrency):
                 flushText()
-                let value = Currency.compact(cost)
-                elements.append(.moneyFrame(text: includeCurrency ? value : value.replacingOccurrences(of: "$", with: ""), bold: alerting))
+                if costUnknown {
+                    elements.append(.moneyFrame(text: "—", bold: alerting))
+                } else {
+                    let value = Currency.compact(cost)
+                    elements.append(.moneyFrame(text: includeCurrency ? value : value.replacingOccurrences(of: "$", with: ""), bold: alerting))
+                }
             case let .text(value):
                 appendLiteral(value)
             case let .cost(precision):
-                appendNumber(Currency.numeric(cost, precision: precision))
+                if costUnknown {
+                    appendLiteral("—")
+                } else {
+                    appendNumber(Currency.numeric(cost, precision: precision))
+                }
             case .compactCost:
-                appendNumber(NumberFormat.compact(cost))
+                if costUnknown {
+                    appendLiteral("—")
+                } else {
+                    appendNumber(NumberFormat.compact(cost))
+                }
             }
         }
         flushText()
