@@ -47,10 +47,13 @@ already merged into `main`.
 7. Create a new `v<version>` tag at that reviewed revision and push only that
    tag to `xingyu-shi/meterlark`. Do not push unrelated local tags or branches.
 8. Configure the update-signing secret under the [app update procedure](app-updates.md).
-   Pushing the tag runs the Release workflow. It tests, signs with the
-   Developer ID certificate, notarizes and staples both the app and DMG, and
-   creates a draft GitHub Release with the exact versioned DMG and ZIP, each
-   with a SHA-256 checksum file naming its artifact, and a signed `appcast.xml`.
+   Pushing the tag runs the Release workflow on a single `xcode-27` runner
+   inside the `release` environment. It validates the tag and `main`
+   ancestry, runs the release tests, and only then imports signing secrets to
+   sign with the Developer ID certificate, notarize and staple both the app and
+   DMG, and create a draft GitHub Release with the exact versioned DMG and ZIP,
+   each with a SHA-256 checksum file naming its artifact, and a signed
+   `appcast.xml`.
    Keep the signing secrets in the `release`
    environment, limited to `v*` tags with a required reviewer. Replace the
    generated notes with user-facing notes from the
@@ -61,9 +64,13 @@ already merged into `main`.
    alone does not publish a GitHub Release. When restoring historical
    notes, do not invent old release assets or publish unaudited old refs.
 
-CI runs the source-content check and a checksum-verified Gitleaks build with a
-read-only repository token. Add a public URL host to the checker only after
-reviewing why the source needs it.
+CI runs the `public-content` job (the source-content check, update feed
+metadata tests, and a checksum-verified Gitleaks scan) on `ubuntu-latest` for
+pull requests and `main` pushes with a read-only repository token. The
+`xcode-27` test and packaging job runs on pull requests that modify
+non-documentation files (and on demand via `workflow_dispatch`), avoiding a
+second macOS runner queue on `main` merge commits. Add a public URL host to the
+checker only after reviewing why the source needs it.
 
 Deleting a file leaves it in prior commits and tags. Replacing Git history
 does not erase old clones, downloads, cached views, or copies held elsewhere.
